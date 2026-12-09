@@ -1,6 +1,6 @@
 # OpenCL ViT-B/16 baseline
 
-The full forward pass runs on the GPU. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 10, [larger QKV tile](docs/stage-10.md)). Attention stays separate for each image. See [the stage comparison](docs/stages.md) for results.
+The full forward pass runs on the GPU. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 11, [class-token-only final block](docs/stage-11.md)). Attention stays separate for each image. See [the stage comparison](docs/stages.md) for results.
 
 ## Build and check
 
@@ -9,8 +9,9 @@ Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/vit                       # default Stage 10, batch size 4; checks all 100 images
-VIT_BATCH=2 ./build/vit           # Stage 10, batch size 2
+./build/vit                       # default Stage 11, batch size 4; checks all 100 images
+VIT_BATCH=2 ./build/vit           # Stage 11, batch size 2
+VIT_STAGE=10 ./build/vit          # all tokens through the final block
 VIT_STAGE=9 ./build/vit           # original QKV tile with the larger FC1 tile
 VIT_STAGE=8 ./build/vit           # original FC1 tile with tuned softmax
 VIT_STAGE=7 ./build/vit           # micro-batched path with original softmax

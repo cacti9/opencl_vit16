@@ -14,7 +14,7 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 10
+#define VIT_MAX_STAGE 11
 #define DEFAULT_BATCH 4
 #define LN_THREADS 128
 #define S_BM 16
@@ -81,6 +81,7 @@ typedef struct {
   int stage, batch;
   Profile *profile;
   cl_kernel class_norm, wide_fc1, wide_qkv;
+  cl_kernel cls_scores, cls_context, cls_residual;
   cl_context context;
   cl_command_queue queue;
   cl_program program;
@@ -102,7 +103,7 @@ static int select_stage(void) {
   errno = 0;
   const long stage = strtol(value, &end, 10);
   if (errno || end == value || *end || stage < 0 || stage > VIT_MAX_STAGE || stage == 6)
-    fail("VIT_STAGE must be 0 through 5 or 7 through 10 (Stage 6 is a report)");
+    fail("VIT_STAGE must be 0 through 5 or 7 through 11 (Stage 6 is a report)");
   return (int)stage;
 }
 
@@ -228,7 +229,7 @@ static void init_opencl(ViT *vit) {
   CHECK_ERROR(err);
 
   const int study = vit->stage >= 4;
-  size_t length[5];
+  size_t length[6];
   char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
   const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
@@ -236,10 +237,12 @@ static void init_opencl(ViT *vit) {
       : study ? NULL : get_source_code(path, &length[2]);
   char *softmax = vit->stage >= 8 ? get_source_code("kernel_softmax.cl", &length[3]) : NULL;
   char *fc1 = vit->stage >= 9 ? get_source_code("kernel_fc1.cl", &length[4]) : NULL;
-  const char *sources[] = {common, model, matmul, softmax, fc1};
-  const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL);
+  char *cls = vit->stage >= 11 ? get_source_code("kernel_final_cls.cl", &length[5]) : NULL;
+  const char *sources[] = {common, model, matmul, softmax, fc1, cls};
+  const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL) + (cls != NULL);
   vit->program = clCreateProgramWithSource(vit->context, source_count, sources, length, &err);
   CHECK_ERROR(err);
+  free(cls);
   free(fc1);
   free(softmax);
   free(matmul);
@@ -275,7 +278,14 @@ static void init_opencl(ViT *vit) {
     vit->kernel[i] = clCreateKernel(vit->program, name, &err);
     CHECK_ERROR(err);
   }
-  if (vit->batch) {
+  if (vit->stage >= 11) {
+    vit->cls_scores = clCreateKernel(vit->program, "final_cls_scores", &err);
+    CHECK_ERROR(err);
+    vit->cls_context = clCreateKernel(vit->program, "final_cls_context", &err);
+    CHECK_ERROR(err);
+    vit->cls_residual = clCreateKernel(vit->program, "final_cls_residual", &err);
+    CHECK_ERROR(err);
+  } else if (vit->batch) {
     vit->class_norm = clCreateKernel(vit->program, "batch_class_norm", &err);
     CHECK_ERROR(err);
   }
@@ -320,6 +330,9 @@ static void cleanup(ViT *vit) {
   if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
   if (vit->wide_fc1) CHECK_ERROR(clReleaseKernel(vit->wide_fc1));
   if (vit->wide_qkv) CHECK_ERROR(clReleaseKernel(vit->wide_qkv));
+  if (vit->cls_scores) CHECK_ERROR(clReleaseKernel(vit->cls_scores));
+  if (vit->cls_context) CHECK_ERROR(clReleaseKernel(vit->cls_context));
+  if (vit->cls_residual) CHECK_ERROR(clReleaseKernel(vit->cls_residual));
   CHECK_ERROR(clReleaseProgram(vit->program));
   CHECK_ERROR(clReleaseCommandQueue(vit->queue));
   CHECK_ERROR(clReleaseContext(vit->context));
@@ -422,7 +435,7 @@ static void patch_embedding(const ViT *vit, int n) {
 }
 
 static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
-  cl_kernel kernel = w == 148 && vit->batch ? vit->class_norm : vit->kernel[LAYER_NORM];
+  cl_kernel kernel = w == 148 && vit->class_norm ? vit->class_norm : vit->kernel[LAYER_NORM];
   SET_ARG(kernel, 0, X);
   SET_ARG(kernel, 1, vit->W[w]);
   SET_ARG(kernel, 2, vit->W[w + 1]);
@@ -435,51 +448,55 @@ static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
   }
 }
 
-static void attention(const ViT *vit, int n, int w) {
+static void attention(const ViT *vit, int n, int w, int cls_only) {
+  const int queries = cls_only ? 1 : T;
   linear(vit, vit->kernel[LINEAR_BIAS], n * T, D, QKV_DIM,
          vit->norm, vit->W[w], vit->W[w + 1], vit->QKV, PROFILE_QKV);
 
-  cl_kernel kernel = vit->kernel[SCORES];
+  cl_kernel kernel = cls_only ? vit->cls_scores : vit->kernel[SCORES];
   SET_ARG(kernel, 0, vit->QKV);
   SET_ARG(kernel, 1, vit->S);
-  launch_matmul(vit, kernel, T, T, n * HEADS, SCORES);
+  launch_matmul(vit, kernel, queries, T, n * HEADS, SCORES);
 
   kernel = vit->kernel[SOFTMAX_ROWS];
   SET_ARG(kernel, 0, vit->S);
   const size_t softmax_local = vit->stage >= 8 ? SMALL_SOFTMAX_THREADS : SOFTMAX_THREADS;
-  const size_t softmax_global = n * HEADS * T * softmax_local;
+  const size_t softmax_global = n * HEADS * queries * softmax_local;
   launch(vit, kernel, 1, &softmax_global, &softmax_local, SOFTMAX_ROWS);
 
-  kernel = vit->kernel[ATTENTION_CONTEXT];
+  kernel = cls_only ? vit->cls_context : vit->kernel[ATTENTION_CONTEXT];
   SET_ARG(kernel, 0, vit->QKV);
   SET_ARG(kernel, 1, vit->S);
   SET_ARG(kernel, 2, vit->Z);
-  launch_matmul(vit, kernel, T, HD, n * HEADS, ATTENTION_CONTEXT);
+  launch_matmul(vit, kernel, queries, HD, n * HEADS, ATTENTION_CONTEXT);
 
-  linear(vit, vit->kernel[LINEAR_BIAS], n * T, D, D,
+  linear(vit, vit->kernel[LINEAR_BIAS], n * queries, D, D,
          vit->Z, vit->W[w + 2], vit->W[w + 3], vit->branch, PROFILE_OUT);
 }
 
-static void residual_add(const ViT *vit, int n, cl_mem X, cl_mem Y, cl_mem Z) {
-  cl_kernel kernel = vit->kernel[RESIDUAL_ADD];
+static void residual_add(const ViT *vit, int rows, cl_mem X, cl_mem Y, cl_mem Z, int cls_skip) {
+  cl_kernel kernel = cls_skip ? vit->cls_residual : vit->kernel[RESIDUAL_ADD];
   SET_ARG(kernel, 0, X);
   SET_ARG(kernel, 1, Y);
   SET_ARG(kernel, 2, Z);
-  launch_1d(vit, kernel, n * T * D);
+  const size_t global = (size_t)rows * D;
+  launch(vit, kernel, 1, &global, NULL, RESIDUAL_ADD);
 }
 
 static void encoder(const ViT *vit, int n, int layer, cl_mem X, cl_mem Y) {
   const int w = 4 + layer * 12;
-  layer_norm(vit, n * T, X, w);
-  attention(vit, n, w + 2);
-  residual_add(vit, n, X, vit->branch, vit->residual);
+  const int cls_only = vit->stage >= 11 && layer == DEPTH - 1;
+  const int rows = cls_only ? n : n * T;
+  layer_norm(vit, n * T, X, w);  // The last block still needs every K/V token.
+  attention(vit, n, w + 2, cls_only);
+  residual_add(vit, rows, X, vit->branch, vit->residual, cls_only);
 
-  layer_norm(vit, n * T, vit->residual, w + 6);
-  linear(vit, vit->kernel[LINEAR_GELU], n * T, D, HIDDEN_DIM,
+  layer_norm(vit, rows, vit->residual, w + 6);
+  linear(vit, vit->kernel[LINEAR_GELU], rows, D, HIDDEN_DIM,
          vit->norm, vit->W[w + 8], vit->W[w + 9], vit->hidden, LINEAR_GELU);
-  linear(vit, vit->kernel[LINEAR_BIAS], n * T, HIDDEN_DIM, D,
+  linear(vit, vit->kernel[LINEAR_BIAS], rows, HIDDEN_DIM, D,
          vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch, PROFILE_FC2);
-  residual_add(vit, n, vit->residual, vit->branch, Y);
+  residual_add(vit, rows, vit->residual, vit->branch, Y, 0);
 }
 
 static void classify(const ViT *vit, int n, cl_mem X) {
