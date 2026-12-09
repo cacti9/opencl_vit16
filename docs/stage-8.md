@@ -31,6 +31,8 @@ Both GPUs passed all 100 predictions. The largest absolute difference over all 1
 
 [Wall samples](benchmarks/stages-7-8-wall.csv) · [GPU event samples](benchmarks/stages-7-8-events.csv)
 
+A [follow-up FC2 tile sweep](fc2-batched-experiment.md) at `M=788` found different winners on the two GPUs. No FC2 change was adopted.
+
 ```sh
 python bench_stages.py --gpu 0 1 --stages 7 8 --batch-sizes 4 --repeats 7 --csv /tmp/vit-softmax.csv
 VIT_GPU=1 VIT_STAGE=8 VIT_PROFILE_FILE=/tmp/vit-softmax-profile.csv ./build/vit
