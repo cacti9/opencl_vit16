@@ -33,6 +33,6 @@ Raw samples: reduction depth [wall](benchmarks/fc2-bk-wall.csv) / [events](bench
 |---|---|
 | **Batch 2 or 4 independent images** | Adopted in [Stage 7](stage-7.md), which keeps attention and softmax separate per image. |
 | **Fuse residual additions into projection stores** | Add the skip input in the attention output and FC2 epilogues. This removes two launches per encoder and can eliminate the separate branch buffer. Measure full-model wall time; the existing add kernels are a small share of GPU time. |
-| **Compare a fused attention core** | Try the tiled FlashAttention-style example against `scores → softmax → context` in the full model. Check all outputs and compare end-to-end time at `T=197`, not just attention-core time. |
+| **Compare a fused attention core** | The [tiled FlashAttention experiment](fa-experiment.md) was not adopted: it did not improve the full-model forward loop at `T=197`. |
 | **Overlap transfers if profiling warrants it** | Double-buffer batches and use events to guard reuse. Measure whether transfer and execution actually overlap; do not assume overlap from extra queues alone. |
 | **Improve patch embedding or the classifier last** | Try gathering patches directly in the projection loader, or a cooperative classifier/softmax. Prioritize these only if the updated profile shows they matter. |

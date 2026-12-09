@@ -25,6 +25,8 @@ All 100 predictions passed on both GPUs. All 100,000 output probabilities were b
 
 [Wall samples](benchmarks/stages-5-7-wall.csv) · [GPU event samples](benchmarks/stages-5-7-events.csv)
 
+The separate [tiled FlashAttention experiment](fa-experiment.md) did not improve the forward loop at batch 4 or 8, so Stage 7 retains conventional attention.
+
 ```sh
 python bench_stages.py --gpu 0 1 --stages 5 7 --batch-sizes 1 2 4 --repeats 5 --csv /tmp/vit-batch.csv
 VIT_GPU=0 VIT_STAGE=7 VIT_BATCH=4 VIT_PROFILE_FILE=/tmp/vit-batch-profile.csv ./build/vit
