@@ -13,7 +13,9 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 0
+#define VIT_MAX_STAGE 1
+#define S_BM 16
+#define S_BN 32
 
 // Keep the launch constants in sync with kernel_merge.cl.
 #define BM 32
@@ -162,7 +164,8 @@ static void init_opencl(ViT *vit) {
   size_t length[3];
   char *common = get_source_code("kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
-  char *matmul = get_source_code("kernel_scalar.cl", &length[2]);
+  const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
+  char *matmul = get_source_code(path, &length[2]);
   const char *sources[] = {common, model, matmul};
   vit->program = clCreateProgramWithSource(vit->context, 3, sources, length, &err);
   CHECK_ERROR(err);
@@ -242,8 +245,15 @@ static void launch_1d(const ViT *vit, cl_kernel kernel, size_t n) {
 
 static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, size_t heads) {
   const cl_uint dims = heads ? 3 : 2;
-  const size_t global[] = {N, M, heads};
-  launch(vit, kernel, dims, global, NULL);
+  if (vit->stage == 0) {
+    const size_t global[] = {N, M, heads};
+    launch(vit, kernel, dims, global, NULL);
+    return;
+  }
+  const size_t threads = S_BM * S_BN;
+  const size_t global[] = {((M + S_BM - 1) / S_BM) * threads, (N + S_BN - 1) / S_BN, heads};
+  const size_t local[] = {threads, 1, 1};
+  launch(vit, kernel, dims, global, local);
 }
 
 static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
