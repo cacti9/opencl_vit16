@@ -15,6 +15,6 @@ We screened six standalone `BM×BN×BK` configurations, then tested `64×64×16`
 
 `64×64×16` improved forward wall time by **2.94%** on the 5090 and **2.86%** on the 4060 Ti, winning all nine paired runs on both GPUs. Its full-program gains versus the original were smaller. On the 5090, it did not beat the standalone control's full-program median despite a faster forward loop.
 
-Every tested variant matched all 100,000 Stage 8 probabilities bit-for-bit on both GPUs. The finalist also passed the partial-batch test. **`64×64×16` is a Stage 9 candidate; this report makes no runtime change.**
+Every tested variant matched all 100,000 Stage 8 probabilities bit-for-bit on both GPUs. The finalist also passed the partial-batch test. **`64×64×16` was adopted for FC1 in [Stage 9](stage-9.md).** This report shows the standalone prototype sweep; Stage 9 has a separate integrated rerun.
 
 Raw samples: screening [wall](benchmarks/fc1-batched-screen-wall.csv) / [events](benchmarks/fc1-batched-screen-events.csv); finalists [wall](benchmarks/fc1-batched-finalists-wall.csv) / [events](benchmarks/fc1-batched-finalists-events.csv).
