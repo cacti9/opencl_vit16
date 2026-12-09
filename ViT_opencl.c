@@ -64,8 +64,14 @@ static const char *const kernel_names[NUM_KERNELS] = {
   "pack_patches", "token_pos", "layer_norm", "residual_add", "classifier", "softmax_classes"
 };
 
-enum { PROFILE_PATCH = NUM_KERNELS, PROFILE_QKV, PROFILE_OUT, PROFILE_FC2, NUM_PROFILE_OPS };
-static const char *const projection_names[] = {"patch_projection", "qkv_projection", "out_projection", "fc2"};
+enum {
+  PROFILE_PATCH = NUM_KERNELS, PROFILE_QKV, PROFILE_OUT, PROFILE_FC2,
+  PROFILE_FC2_WEIGHT_PACK, PROFILE_FC2_TENSOR, NUM_PROFILE_OPS
+};
+static const char *const projection_names[] = {
+  "patch_projection", "qkv_projection", "out_projection", "fc2",
+  "fc2_weight_pack", "fc2_tensor"
+};
 
 typedef struct {
   cl_event event;
@@ -82,6 +88,9 @@ typedef struct {
   Profile *profile;
   cl_kernel class_norm, wide_fc1, wide_qkv;
   cl_kernel cls_scores, cls_context, cls_residual;
+  cl_kernel fc2_pack_weights, fc2_tensor_kernel;
+  cl_mem fc2_half[DEPTH - 1];
+  int tensor_fc2, tensor_fc2_shared, tensor_fc2_m32, tensor_fc2_tile_k, tensor_fc2_variant;
   cl_context context;
   cl_command_queue queue;
   cl_program program;
@@ -90,6 +99,9 @@ typedef struct {
   cl_mem image, patches, patch_tokens;
   cl_mem X[2], norm, QKV, S, Z, branch, residual, hidden, logits;
 } ViT;
+
+static void launch(const ViT *vit, cl_kernel kernel, cl_uint dims,
+                   const size_t *global, const size_t *local, int op);
 
 static void fail(const char *message) {
   fprintf(stderr, "%s\n", message);
@@ -105,6 +117,35 @@ static int select_stage(void) {
   if (errno || end == value || *end || stage < 0 || stage > VIT_MAX_STAGE || stage == 6)
     fail("VIT_STAGE must be 0 through 5 or 7 through 11 (Stage 6 is a report)");
   return (int)stage;
+}
+
+static int select_tensor_fc2(ViT *vit) {
+  const char *value = getenv("VIT_FC2_TENSOR");
+  if (!value || !*value || !strcmp(value, "0")) return 0;
+  if (strcmp(value, "1")) fail("VIT_FC2_TENSOR must be 0 or 1");
+  if (vit->stage != 11) fail("VIT_FC2_TENSOR is available only with Stage 11");
+  vit->tensor_fc2 = 1;
+  const char *variant = getenv("VIT_FC2_TENSOR_VARIANT");
+  if (variant && *variant) {
+    if (!strcmp(variant, "shared")) vit->tensor_fc2_shared = 1;
+    else if (!strcmp(variant, "shared_m32")) {
+      vit->tensor_fc2_shared = 1;
+      vit->tensor_fc2_m32 = 1;
+    } else if (!strcmp(variant, "direct")) vit->tensor_fc2_shared = 0;
+    else fail("VIT_FC2_TENSOR_VARIANT must be direct, shared, or shared_m32");
+  } else {
+    vit->tensor_fc2_shared = 1;
+    vit->tensor_fc2_m32 = 1;
+    vit->tensor_fc2_variant = 3;
+  }
+  if (variant && !strcmp(variant, "direct")) vit->tensor_fc2_variant = 1;
+  else if (variant && !strcmp(variant, "shared")) vit->tensor_fc2_variant = 2;
+  else if (variant && !strcmp(variant, "shared_m32")) vit->tensor_fc2_variant = 3;
+  const char *tile = getenv("VIT_FC2_TILE_K");
+  vit->tensor_fc2_tile_k = tile && *tile ? atoi(tile) : 32;
+  if (vit->tensor_fc2_tile_k != 32 && vit->tensor_fc2_tile_k != 64)
+    fail("VIT_FC2_TILE_K must be 32 or 64");
+  return 1;
 }
 
 static int select_batch(int stage) {
@@ -229,7 +270,7 @@ static void init_opencl(ViT *vit) {
   CHECK_ERROR(err);
 
   const int study = vit->stage >= 4;
-  size_t length[6];
+  size_t length[7];
   char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
   const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
@@ -238,10 +279,13 @@ static void init_opencl(ViT *vit) {
   char *softmax = vit->stage >= 8 ? get_source_code("kernel_softmax.cl", &length[3]) : NULL;
   char *fc1 = vit->stage >= 9 ? get_source_code("kernel_fc1.cl", &length[4]) : NULL;
   char *cls = vit->stage >= 11 ? get_source_code("kernel_final_cls.cl", &length[5]) : NULL;
-  const char *sources[] = {common, model, matmul, softmax, fc1, cls};
-  const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL) + (cls != NULL);
+  char *fc2_tensor = vit->tensor_fc2 ? get_source_code("kernel_fc2_tensor.cl", &length[6]) : NULL;
+  const char *sources[] = {common, model, matmul, softmax, fc1, cls, fc2_tensor};
+  const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL) +
+                               (cls != NULL) + (fc2_tensor != NULL);
   vit->program = clCreateProgramWithSource(vit->context, source_count, sources, length, &err);
   CHECK_ERROR(err);
+  free(fc2_tensor);
   free(cls);
   free(fc1);
   free(softmax);
@@ -249,9 +293,30 @@ static void init_opencl(ViT *vit) {
   free(model);
   free(common);
 
-  char options[64];
-  snprintf(options, sizeof(options), "-cl-std=CL1.2 -DVIT_STAGE=%d", vit->stage);
+  char options[160];
+  snprintf(options, sizeof(options), "-cl-std=CL1.2 -DVIT_STAGE=%d -DVIT_FC2_TENSOR=%d -DVIT_FC2_TILE_K=%d -DVIT_FC2_VARIANT=%d",
+           vit->stage, vit->tensor_fc2, vit->tensor_fc2_tile_k, vit->tensor_fc2_variant);
   err = clBuildProgram(vit->program, 1, &device, options, NULL, NULL);
+  if (err == CL_SUCCESS) {
+    const char *binary_path = getenv("VIT_PROGRAM_BINARY_FILE");
+    if (binary_path && *binary_path) {
+      size_t binary_size = 0;
+      CHECK_ERROR(clGetProgramInfo(vit->program, CL_PROGRAM_BINARY_SIZES,
+                                   sizeof(binary_size), &binary_size, NULL));
+      unsigned char *binary = checked_malloc(binary_size);
+      unsigned char *binary_ptr = binary;
+      CHECK_ERROR(clGetProgramInfo(vit->program, CL_PROGRAM_BINARIES,
+                                   sizeof(binary_ptr), &binary_ptr, NULL));
+      FILE *binary_file = fopen(binary_path, "wb");
+      if (!binary_file) { perror(binary_path); exit(EXIT_FAILURE); }
+      const size_t written = fwrite(binary, 1, binary_size, binary_file);
+      const int close_error = fclose(binary_file);
+      if (written != binary_size || close_error != 0) {
+        perror(binary_path); free(binary); exit(EXIT_FAILURE);
+      }
+      free(binary);
+    }
+  }
   if (err != CL_SUCCESS) {
     size_t size;
     CHECK_ERROR(clGetProgramBuildInfo(vit->program, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &size));
@@ -290,6 +355,14 @@ static void init_opencl(ViT *vit) {
     CHECK_ERROR(err);
   }
   if (vit->stage >= 9) select_wide_projections(vit, device);
+  if (vit->tensor_fc2) {
+    vit->fc2_pack_weights = clCreateKernel(vit->program, "fc2_pack_weights", &err);
+    CHECK_ERROR(err);
+    const char *tensor_name = vit->tensor_fc2_m32 ? "fc2_tensor_shared_m32" :
+        vit->tensor_fc2_shared ? "fc2_tensor_shared" : "fc2_tensor_direct";
+    vit->fc2_tensor_kernel = clCreateKernel(vit->program, tensor_name, &err);
+    CHECK_ERROR(err);
+  }
 }
 
 static cl_mem make_buffer(const ViT *vit, cl_mem_flags flags, size_t n, float *data) {
@@ -300,9 +373,28 @@ static cl_mem make_buffer(const ViT *vit, cl_mem_flags flags, size_t n, float *d
 }
 
 static void init_buffers(ViT *vit, const Network *networks) {
+  cl_int err;
   for (int i = 0; i < NUM_WEIGHTS; ++i) {
     vit->W[i] = make_buffer(vit, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                             networks[i].size, networks[i].data);
+  }
+  if (vit->tensor_fc2) {
+    const int packed_count = HIDDEN_DIM * D;
+    const size_t packed_bytes = (size_t)packed_count * sizeof(cl_ushort);
+    for (int layer = 0; layer < DEPTH - 1; ++layer) {
+      const int w = 4 + layer * 12;
+      vit->fc2_half[layer] = clCreateBuffer(vit->context, CL_MEM_READ_WRITE,
+                                             packed_bytes, NULL, &err);
+      CHECK_ERROR(err);
+      const cl_int count = packed_count;
+      SET_ARG(vit->fc2_pack_weights, 0, count);
+      SET_ARG(vit->fc2_pack_weights, 1, vit->W[w + 10]);
+      SET_ARG(vit->fc2_pack_weights, 2, vit->fc2_half[layer]);
+      const size_t global = (size_t)packed_count / 2;
+      launch(vit, vit->fc2_pack_weights, 1, &global, NULL, PROFILE_FC2_WEIGHT_PACK);
+    }
+    // Include the one-time GPU-side FP32->FP16 weight packing in setup timing.
+    CHECK_ERROR(clFinish(vit->queue));
   }
   const size_t batch = vit->batch ? vit->batch : 1;
   vit->image = make_buffer(vit, CL_MEM_READ_ONLY, batch * IN_CHANS * IMG_SIZE * IMG_SIZE, NULL);
@@ -326,6 +418,10 @@ static void cleanup(ViT *vit) {
   for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); ++i)
     CHECK_ERROR(clReleaseMemObject(scratch[i]));
   for (int i = 0; i < NUM_WEIGHTS; ++i) CHECK_ERROR(clReleaseMemObject(vit->W[i]));
+  for (int i = 0; i < DEPTH - 1; ++i)
+    if (vit->fc2_half[i]) CHECK_ERROR(clReleaseMemObject(vit->fc2_half[i]));
+  if (vit->fc2_pack_weights) CHECK_ERROR(clReleaseKernel(vit->fc2_pack_weights));
+  if (vit->fc2_tensor_kernel) CHECK_ERROR(clReleaseKernel(vit->fc2_tensor_kernel));
   for (int i = 0; i < NUM_KERNELS; ++i) CHECK_ERROR(clReleaseKernel(vit->kernel[i]));
   if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
   if (vit->wide_fc1) CHECK_ERROR(clReleaseKernel(vit->wide_fc1));
@@ -418,6 +514,24 @@ static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
   launch_matmul(vit, kernel, M, N, 0, op);
 }
 
+static void tensor_linear_fc2(const ViT *vit, int layer, int M, int K, int N,
+                              cl_mem A, cl_mem bias, cl_mem C) {
+  cl_kernel kernel = vit->fc2_tensor_kernel;
+  SET_ARG(kernel, 0, M);
+  SET_ARG(kernel, 1, K);
+  SET_ARG(kernel, 2, N);
+  SET_ARG(kernel, 3, A);
+  SET_ARG(kernel, 4, vit->fc2_half[layer]);
+  SET_ARG(kernel, 5, bias);
+  SET_ARG(kernel, 6, C);
+  const size_t tile_m = vit->tensor_fc2_m32 ? 32 : 16;
+  const size_t tile_n = vit->tensor_fc2_shared ? 64 : 8;
+  const size_t threads = vit->tensor_fc2_m32 ? 512 : vit->tensor_fc2_shared ? 256 : 32;
+  const size_t global[] = {((size_t)M + tile_m - 1) / tile_m * threads, (size_t)N / tile_n};
+  const size_t local[] = {threads, 1};
+  launch(vit, kernel, 2, global, local, PROFILE_FC2_TENSOR);
+}
+
 static void patch_embedding(const ViT *vit, int n) {
   cl_kernel kernel = vit->kernel[PACK_PATCHES];
   SET_ARG(kernel, 0, vit->image);
@@ -494,8 +608,12 @@ static void encoder(const ViT *vit, int n, int layer, cl_mem X, cl_mem Y) {
   layer_norm(vit, rows, vit->residual, w + 6);
   linear(vit, vit->kernel[LINEAR_GELU], rows, D, HIDDEN_DIM,
          vit->norm, vit->W[w + 8], vit->W[w + 9], vit->hidden, LINEAR_GELU);
-  linear(vit, vit->kernel[LINEAR_BIAS], rows, HIDDEN_DIM, D,
-         vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch, PROFILE_FC2);
+  if (vit->tensor_fc2 && layer < DEPTH - 1)
+    tensor_linear_fc2(vit, layer, rows, HIDDEN_DIM, D, vit->hidden,
+                      vit->W[w + 11], vit->branch);
+  else
+    linear(vit, vit->kernel[LINEAR_BIAS], rows, HIDDEN_DIM, D,
+           vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch, PROFILE_FC2);
   residual_add(vit, rows, vit->residual, vit->branch, Y, 0);
 }
 
@@ -519,6 +637,7 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
   ViT vit = {0};
   vit.stage = select_stage();
   vit.batch = select_batch(vit.stage);
+  select_tensor_fc2(&vit);
   Profile profile = {0};
   const char *profile_path = getenv("VIT_PROFILE_FILE");
   vit.profile = profile_path && *profile_path ? &profile : NULL;

@@ -25,6 +25,16 @@ Windows: use CMake with a recent MSVC and an OpenCL SDK, then run `.\build\Relea
 
 Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.c` in place of `ViT_seq.c`, so the same call runs on OpenCL without changing the driver's output. The original `clock()` timer is not a portable wall-time measurement. Set `VIT_TIMING_FILE=/path/to/timing.csv` to record monotonic wall time for OpenCL setup, the full forward loop (including image transfers), and cleanup. Use an external wall timer to include file I/O and comparison. Separately, `VIT_PROFILE_FILE=/path/to/events.csv` records summed OpenCL kernel times per operation.
 
+## Experimental Tensor Core FC2
+
+Stage 11's FP32 path is still the default. On the experimental branch, opt in with:
+
+```sh
+VIT_GPU=1 VIT_FC2_TENSOR=1 ./build/vit
+```
+
+`ViT_opencl.c` loads `kernel_fc2_tensor.cl` only when enabled. The kernel uses NVIDIA inline PTX for FC2 in encoder blocks 1–11; it does not require CUDA runtime or cuBLAS. This mixed-precision path was tested on Linux with the RTX 5090 and RTX 4060 Ti, not on native Windows. Leave `VIT_FC2_TENSOR` unset to run the original FP32 path. See the [Tensor Core FC2 report](docs/tensor-core-fc2.md) for the tile sweep, measured speedups, and remaining experiments.
+
 ## Optimization notes
 
 See [Stage 0](docs/stage-0.md) for the baseline choices and [Stage 6](docs/stage-6.md) for the initial FC2 sweep. The [Stage 10 report](docs/stage-10.md#rtx-4060-compatibility-and-grading-preflight) explains the launch fallback and the RTX 4060 grading preflight.
