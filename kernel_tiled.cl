@@ -2,8 +2,13 @@
 #define S_BM 16
 #define S_BN 32
 #define S_BK 16
+#if VIT_STAGE == 1
 #define S_TM 1
 #define S_TN 1
+#else
+#define S_TM 4
+#define S_TN 4
+#endif
 #define S_THREADS ((S_BM * S_BN) / (S_TM * S_TN))
 
 inline void stage_matmul(int K, __global const float *A, int sa, int validM,
@@ -23,8 +28,19 @@ inline void stage_matmul(int K, __global const float *A, int sa, int validM,
           ? (transB ? B[col * sb + bk + k] : B[(bk + k) * sb + col]) : 0.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+#if VIT_STAGE == 1
     for (int k = 0; k < S_BK; ++k)
       r[0] = fma(As[k * S_BM + threadRow], Bs[k * S_BN + threadCol], r[0]);
+#else
+    for (int k = 0; k < S_BK; ++k) {
+      float a[S_TM], b[S_TN];
+      for (int m = 0; m < S_TM; ++m) a[m] = As[k * S_BM + threadRow * S_TM + m];
+      for (int n = 0; n < S_TN; ++n) b[n] = Bs[k * S_BN + threadCol * S_TN + n];
+      for (int m = 0; m < S_TM; ++m)
+        for (int n = 0; n < S_TN; ++n)
+          r[m * S_TN + n] = fma(a[m], b[n], r[m * S_TN + n]);
+    }
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 }

@@ -13,7 +13,7 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 1
+#define VIT_MAX_STAGE 2
 #define S_BM 16
 #define S_BN 32
 
@@ -173,7 +173,9 @@ static void init_opencl(ViT *vit) {
   free(model);
   free(common);
 
-  err = clBuildProgram(vit->program, 1, &device, "-cl-std=CL1.2", NULL, NULL);
+  char options[64];
+  snprintf(options, sizeof(options), "-cl-std=CL1.2 -DVIT_STAGE=%d", vit->stage);
+  err = clBuildProgram(vit->program, 1, &device, options, NULL, NULL);
   if (err != CL_SUCCESS) {
     size_t size;
     CHECK_ERROR(clGetProgramBuildInfo(vit->program, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &size));
@@ -250,7 +252,7 @@ static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, 
     launch(vit, kernel, dims, global, NULL);
     return;
   }
-  const size_t threads = S_BM * S_BN;
+  const size_t threads = vit->stage == 1 ? S_BM * S_BN : S_BM * S_BN / (TM * TN);
   const size_t global[] = {((M + S_BM - 1) / S_BM) * threads, (N + S_BN - 1) / S_BN, heads};
   const size_t local[] = {threads, 1, 1};
   launch(vit, kernel, dims, global, local);
