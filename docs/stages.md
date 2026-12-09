@@ -25,6 +25,8 @@ The tiled stages use `BK=16`. Stage 2 keeps output-tile size fixed, but work-gro
 
 ## Measured results
 
+For a direct baseline-to-final comparison, see [Stage 0 vs. Stage 11: End-to-end speedup](stage-0-vs-11.md).
+
 Median seconds over three measured runs per case for Stages 0–5, five for the Stage 7 comparison, seven for Stage 8, nine each for Stages 9 and 10, and twelve for Stage 11, after one warm-up per case. Cases ran serially with rotated stage order. Samples are grouped by GPU, repeat, and stage; `run_order` records the actual execution order. Host: Ryzen 9 9950X, Linux, NVIDIA driver 620.73.04.
 
 [Stages 0–4 raw CSV](benchmarks/stages-0-4.csv) · [Matched Stages 4–5 raw CSV](benchmarks/stages-4-5-wall.csv) · [Matched Stages 5–7 raw CSV](benchmarks/stages-5-7-wall.csv) · [Matched Stages 7–8 raw CSV](benchmarks/stages-7-8-wall.csv) · [Matched Stages 8–9 raw CSV](benchmarks/stages-8-9-wall.csv) · [Matched Stages 9–10 raw CSV](benchmarks/stages-9-10-wall.csv) · [Matched Stages 10–11 raw CSV](benchmarks/stages-10-11-wall.csv)
