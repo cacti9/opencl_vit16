@@ -1,0 +1,23 @@
+# OpenCL ViT-B/16 baseline
+
+The full forward pass runs on the GPU, one image at a time. [Stage 0](docs/stage-0.md) uses scalar matrix multiplication: one work-item per output, no local-memory tiling, register blocking, or vector loads/stores. All 12 encoder layers use the same shapes.
+
+## Build and check
+
+Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, and both kernel sources. Install OpenCL development headers, the ICD loader, and a GPU driver/runtime.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+VIT_STAGE=0 ./build/vit           # scalar baseline; checks all 100 images
+VIT_GPU=1 ./build/vit             # second OpenCL GPU
+./build/vit_cpu                   # original sequential forward pass; much slower
+```
+
+Windows: use CMake with a recent MSVC and an OpenCL SDK, then run `.\build\Release\vit.exe` from the project root. If CMake cannot find the SDK, set `OpenCL_INCLUDE_DIR` and `OpenCL_LIBRARY` to its include directory and import library.
+
+Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.c` in place of `ViT_seq.c`, so the same call runs on OpenCL without changing the driver's output. The original `clock()` timer is not a portable wall-time measurement. Set `VIT_TIMING_FILE=/path/to/timing.csv` to record monotonic wall time for OpenCL setup, the full forward loop (including image transfers), and cleanup. Use an external wall timer to include file I/O and comparison.
+
+## Optimization notes
+
+See [Stage 0](docs/stage-0.md) for the optimizations already applied and what to try next.
