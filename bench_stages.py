@@ -62,11 +62,8 @@ def main():
         raise RuntimeError("Expected the course's 100-image answer file")
     rows = []
     args.csv.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="vit-stages-") as directory, args.csv.open("w", newline="") as file:
+    with tempfile.TemporaryDirectory(prefix="vit-stages-") as directory:
         timing = Path(directory) / "timing.csv"
-        writer = csv.DictWriter(file, fieldnames=["gpu", "stage", "repeat", "images", "setup_s",
-                                                  "forward_s", "cleanup_s", "total_s"], lineterminator="\n")
-        writer.writeheader()
         for gpu in args.gpu:
             # Warm each stage once, then rotate case order on each measured repeat.
             for stage in args.stages:
@@ -76,11 +73,16 @@ def main():
                 for stage in args.stages[i:] + args.stages[:i]:
                     row = run(args.exe.resolve(), gpu, stage, timing, expected)
                     row["repeat"] = repeat + 1
-                    writer.writerow(row)
-                    file.flush()
+                    row["run_order"] = len(rows) + 1
                     rows.append(row)
                     print(f"GPU {gpu} stage {stage} repeat {repeat + 1}: "
                           f"forward {float(row['forward_s']):.3f}s, total {row['total_s']:.3f}s", flush=True)
+    rows.sort(key=lambda row: (row["gpu"], row["repeat"], int(row["stage"])))
+    with args.csv.open("w", newline="") as file:
+        fields = ["gpu", "stage", "repeat", "run_order", "images", "setup_s", "forward_s", "cleanup_s", "total_s"]
+        writer = csv.DictWriter(file, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
     print("\nMedians (setup / forward loop / total process, seconds):")
     for gpu in args.gpu:
         for stage in args.stages:

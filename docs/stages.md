@@ -14,7 +14,7 @@ The tiled stages use `BK=16`. Stage 2 keeps output-tile size fixed, but work-gro
 
 ## Measured results
 
-Median seconds over three measured runs per GPU and stage, after one warm-up per stage. Cases ran serially with rotated stage order. Host: Ryzen 9 9950X, Linux, NVIDIA driver 620.73.04. [Raw samples](benchmarks/stages-0-4.csv).
+Median seconds over three measured runs per GPU and stage, after one warm-up per stage. Cases ran serially with rotated stage order. The [raw CSV](benchmarks/stages-0-4.csv) groups samples by GPU, repeat, and stage; `run_order` records the actual order of measured runs. Host: Ryzen 9 9950X, Linux, NVIDIA driver 620.73.04.
 
 | GPU | Stage | OpenCL setup (s) | Forward loop (s) | Total process (s) | Forward vs previous | Forward vs Stage 0 |
 |---|---:|---:|---:|---:|---:|---:|
