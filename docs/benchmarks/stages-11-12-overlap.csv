@@ -1,0 +1,5 @@
+gpu,stage,upload_count,kernel_count,read_count,upload_active_ns,compute_active_ns,any_compute_overlap_ns,previous_batch_overlap_ns,overlapped_previous_batches,previous_batch_transition_count,batch_count
+0,11,100,3450,25,1473888,147625568,0,0,0,24,25
+0,12,100,3450,25,1448416,140184128,1094688,1094688,22,24,25
+1,11,100,3450,25,9849344,455370752,0,0,0,24,25
+1,12,100,3450,25,9840064,453727232,8459936,8459936,23,24,25

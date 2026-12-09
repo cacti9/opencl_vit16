@@ -10,6 +10,7 @@ Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/vit                       # default Stage 11, batch size 4; checks all 100 images
+VIT_STAGE=12 ./build/vit          # opt-in double-buffered batch uploads
 VIT_BATCH=2 ./build/vit           # Stage 11, batch size 2
 VIT_STAGE=10 ./build/vit          # all tokens through the final block
 VIT_STAGE=9 ./build/vit           # original QKV tile with the larger FC1 tile
@@ -27,4 +28,4 @@ Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.
 
 ## Optimization notes
 
-See [Stage 0](docs/stage-0.md) for the baseline choices and [Stage 6](docs/stage-6.md) for the initial FC2 sweep. The [Stage 10 report](docs/stage-10.md#rtx-4060-compatibility-and-grading-preflight) explains the launch fallback and the RTX 4060 grading preflight.
+[Stage 12](docs/stage-12.md) overlaps batch uploads with GPU work; it is opt-in because full-program speedups were inconsistent. See [Stage 0](docs/stage-0.md) for the baseline choices and [Stage 6](docs/stage-6.md) for the initial FC2 sweep. The [Stage 10 report](docs/stage-10.md#rtx-4060-compatibility-and-grading-preflight) explains the launch fallback and the RTX 4060 grading preflight.

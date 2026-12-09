@@ -14,7 +14,8 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 11
+#define VIT_DEFAULT_STAGE 11
+#define VIT_MAX_STAGE 12
 #define DEFAULT_BATCH 4
 #define LN_THREADS 128
 #define S_BM 16
@@ -77,17 +78,28 @@ typedef struct {
   size_t count, capacity;
 } Profile;
 
+enum { TRACE_UPLOAD, TRACE_KERNEL, TRACE_READ };
 typedef struct {
-  int stage, batch;
+  cl_event event;
+  int batch, slot, kind, operation;
+} TransferEvent;
+typedef struct {
+  TransferEvent *events;
+  size_t count, capacity;
+} TransferTrace;
+
+typedef struct {
+  int stage, batch, transfer_pipeline, trace_batch;
   Profile *profile;
+  TransferTrace *transfer_trace;
   cl_kernel class_norm, wide_fc1, wide_qkv;
   cl_kernel cls_scores, cls_context, cls_residual;
   cl_context context;
-  cl_command_queue queue;
+  cl_command_queue queue, upload_queue;
   cl_program program;
   cl_kernel kernel[NUM_KERNELS];
   cl_mem W[NUM_WEIGHTS];
-  cl_mem image, patches, patch_tokens;
+  cl_mem image, image_alt, patches, patch_tokens;
   cl_mem X[2], norm, QKV, S, Z, branch, residual, hidden, logits;
 } ViT;
 
@@ -96,14 +108,29 @@ static void fail(const char *message) {
   exit(EXIT_FAILURE);
 }
 
+static void trace_event(const ViT *vit, cl_event event, int kind, int batch,
+                        int slot, int operation) {
+  TransferTrace *trace = vit->transfer_trace;
+  if (!trace) return;
+  if (trace->count == trace->capacity) {
+    size_t capacity = trace->capacity ? 2 * trace->capacity : 256;
+    TransferEvent *events = realloc(trace->events, capacity * sizeof(*events));
+    if (!events) fail("Could not grow the OpenCL transfer trace");
+    trace->events = events;
+    trace->capacity = capacity;
+  }
+  CHECK_ERROR(clRetainEvent(event));
+  trace->events[trace->count++] = (TransferEvent){event, batch, slot, kind, operation};
+}
+
 static int select_stage(void) {
   const char *value = getenv("VIT_STAGE");
-  if (!value || !*value) return VIT_MAX_STAGE;
+  if (!value || !*value) return VIT_DEFAULT_STAGE;
   char *end;
   errno = 0;
   const long stage = strtol(value, &end, 10);
   if (errno || end == value || *end || stage < 0 || stage > VIT_MAX_STAGE || stage == 6)
-    fail("VIT_STAGE must be 0 through 5 or 7 through 11 (Stage 6 is a report)");
+    fail("VIT_STAGE must be 0 through 5 or 7 through 12 (Stage 6 is a report)");
   return (int)stage;
 }
 
@@ -224,9 +251,14 @@ static void init_opencl(ViT *vit) {
   cl_int err;
   vit->context = clCreateContext(NULL, 1, &device, NULL, NULL, &err);
   CHECK_ERROR(err);
-  const cl_command_queue_properties properties = vit->profile ? CL_QUEUE_PROFILING_ENABLE : 0;
+  const cl_command_queue_properties properties =
+      (vit->profile || vit->transfer_trace) ? CL_QUEUE_PROFILING_ENABLE : 0;
   vit->queue = clCreateCommandQueue(vit->context, device, properties, &err);
   CHECK_ERROR(err);
+  if (vit->transfer_pipeline) {
+    vit->upload_queue = clCreateCommandQueue(vit->context, device, properties, &err);
+    CHECK_ERROR(err);
+  }
 
   const int study = vit->stage >= 4;
   size_t length[6];
@@ -306,6 +338,8 @@ static void init_buffers(ViT *vit, const Network *networks) {
   }
   const size_t batch = vit->batch ? vit->batch : 1;
   vit->image = make_buffer(vit, CL_MEM_READ_ONLY, batch * IN_CHANS * IMG_SIZE * IMG_SIZE, NULL);
+  if (vit->transfer_pipeline)
+    vit->image_alt = make_buffer(vit, CL_MEM_READ_ONLY, batch * IN_CHANS * IMG_SIZE * IMG_SIZE, NULL);
   vit->patches = make_buffer(vit, CL_MEM_READ_WRITE, batch * (T - 1) * D, NULL);
   vit->patch_tokens = make_buffer(vit, CL_MEM_READ_WRITE, batch * (T - 1) * D, NULL);
   for (int i = 0; i < 2; ++i) vit->X[i] = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * D, NULL);
@@ -320,11 +354,11 @@ static void init_buffers(ViT *vit, const Network *networks) {
 }
 
 static void cleanup(ViT *vit) {
-  const cl_mem scratch[] = {vit->image, vit->patches, vit->patch_tokens, vit->X[0], vit->X[1],
-                            vit->norm, vit->QKV, vit->S, vit->Z, vit->branch, vit->residual,
-                            vit->hidden, vit->logits};
+  const cl_mem scratch[] = {vit->image, vit->image_alt, vit->patches, vit->patch_tokens,
+                            vit->X[0], vit->X[1], vit->norm, vit->QKV, vit->S, vit->Z,
+                            vit->branch, vit->residual, vit->hidden, vit->logits};
   for (size_t i = 0; i < sizeof(scratch) / sizeof(scratch[0]); ++i)
-    CHECK_ERROR(clReleaseMemObject(scratch[i]));
+    if (scratch[i]) CHECK_ERROR(clReleaseMemObject(scratch[i]));
   for (int i = 0; i < NUM_WEIGHTS; ++i) CHECK_ERROR(clReleaseMemObject(vit->W[i]));
   for (int i = 0; i < NUM_KERNELS; ++i) CHECK_ERROR(clReleaseKernel(vit->kernel[i]));
   if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
@@ -334,14 +368,16 @@ static void cleanup(ViT *vit) {
   if (vit->cls_context) CHECK_ERROR(clReleaseKernel(vit->cls_context));
   if (vit->cls_residual) CHECK_ERROR(clReleaseKernel(vit->cls_residual));
   CHECK_ERROR(clReleaseProgram(vit->program));
+  if (vit->upload_queue) CHECK_ERROR(clReleaseCommandQueue(vit->upload_queue));
   CHECK_ERROR(clReleaseCommandQueue(vit->queue));
   CHECK_ERROR(clReleaseContext(vit->context));
 }
 
 static void launch(const ViT *vit, cl_kernel kernel, cl_uint dims,
-                   const size_t *global, const size_t *local, int op) {
-  cl_event *event = NULL;
+                   const size_t *global, const size_t *local, int op, cl_event dependency) {
   Profile *p = vit->profile;
+  const int trace = vit->transfer_trace != NULL;
+  cl_event event_value = NULL;
   if (p) {
     if (p->count == p->capacity) {
       size_t capacity = p->capacity ? 2 * p->capacity : 256;
@@ -350,14 +386,17 @@ static void launch(const ViT *vit, cl_kernel kernel, cl_uint dims,
       p->events = events;
       p->capacity = capacity;
     }
-    if (op < 0) {
-      for (op = 0; op < NUM_KERNELS && vit->kernel[op] != kernel; ++op) {}
-      if (op == NUM_KERNELS) fail("Unknown kernel in OpenCL event trace");
-    }
-    p->events[p->count].op = op;
-    event = &p->events[p->count++].event;
   }
-  CHECK_ERROR(clEnqueueNDRangeKernel(vit->queue, kernel, dims, NULL, global, local, 0, NULL, event));
+  if ((p || trace) && op < 0) {
+    for (op = 0; op < NUM_KERNELS && vit->kernel[op] != kernel; ++op) {}
+    if (op == NUM_KERNELS) fail("Unknown kernel in OpenCL event trace");
+  }
+  CHECK_ERROR(clEnqueueNDRangeKernel(vit->queue, kernel, dims, NULL, global, local,
+                                     dependency ? 1 : 0, dependency ? &dependency : NULL,
+                                     (p || trace) ? &event_value : NULL));
+  if (p) p->events[p->count++] = (ProfileEvent){event_value, op};
+  if (trace) trace_event(vit, event_value, TRACE_KERNEL, vit->trace_batch, -1, op);
+  if (!p && trace) CHECK_ERROR(clReleaseEvent(event_value));
 }
 
 static void save_profile(const ViT *vit, const char *path, int images) {
@@ -384,15 +423,47 @@ static void save_profile(const ViT *vit, const char *path, int images) {
   if (fclose(file) != 0) { perror(path); exit(EXIT_FAILURE); }
 }
 
+static void save_transfer_trace(TransferTrace *trace, const char *path, int gpu, int stage,
+                               int images) {
+  FILE *file = fopen(path, "w");
+  if (!file) { perror(path); exit(EXIT_FAILURE); }
+  fprintf(file, "gpu,stage,images,batch,slot,kind,operation,start_ns,end_ns\n");
+  for (size_t i = 0; i < trace->count; ++i) {
+    const TransferEvent entry = trace->events[i];
+    cl_ulong start, end;
+    CHECK_ERROR(clGetEventProfilingInfo(entry.event, CL_PROFILING_COMMAND_START,
+                                        sizeof(start), &start, NULL));
+    CHECK_ERROR(clGetEventProfilingInfo(entry.event, CL_PROFILING_COMMAND_END,
+                                        sizeof(end), &end, NULL));
+    const char *kind = entry.kind == TRACE_UPLOAD ? "upload" :
+        entry.kind == TRACE_KERNEL ? "kernel" : "read";
+    char operation[64];
+    if (entry.kind == TRACE_KERNEL) {
+      const char *name = entry.operation < NUM_KERNELS ? kernel_names[entry.operation]
+          : projection_names[entry.operation - NUM_KERNELS];
+      snprintf(operation, sizeof(operation), "%s", name);
+    } else if (entry.kind == TRACE_UPLOAD) snprintf(operation, sizeof(operation), "image_%d", entry.operation);
+    else snprintf(operation, sizeof(operation), "probabilities");
+    fprintf(file, "%d,%d,%d,%d,%d,%s,%s,%llu,%llu\n", gpu, stage, images,
+            entry.batch, entry.slot, kind, operation,
+            (unsigned long long)start, (unsigned long long)end);
+    CHECK_ERROR(clReleaseEvent(entry.event));
+  }
+  free(trace->events);
+  trace->events = NULL;
+  trace->count = trace->capacity = 0;
+  if (fclose(file) != 0) { perror(path); exit(EXIT_FAILURE); }
+}
+
 static void launch_1d(const ViT *vit, cl_kernel kernel, size_t n) {
-  launch(vit, kernel, 1, &n, NULL, -1);
+  launch(vit, kernel, 1, &n, NULL, -1, NULL);
 }
 
 static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, size_t heads, int op) {
   const cl_uint dims = heads ? 3 : 2;
   if (vit->stage == 0) {
     const size_t global[] = {N, M, heads};
-    launch(vit, kernel, dims, global, NULL, op);
+    launch(vit, kernel, dims, global, NULL, op, NULL);
     return;
   }
   const size_t bm = kernel == vit->wide_fc1 || kernel == vit->wide_qkv ? WIDE_PROJECTION_BM :
@@ -401,7 +472,7 @@ static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, 
   const size_t threads = vit->stage == 1 ? bm * bn : bm * bn / (TM * TN);
   const size_t global[] = {((M + bm - 1) / bm) * threads, (N + bn - 1) / bn, heads};
   const size_t local[] = {threads, 1, 1};
-  launch(vit, kernel, dims, global, local, op);
+  launch(vit, kernel, dims, global, local, op, NULL);
 }
 
 static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
@@ -418,11 +489,12 @@ static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
   launch_matmul(vit, kernel, M, N, 0, op);
 }
 
-static void patch_embedding(const ViT *vit, int n) {
+static void patch_embedding(const ViT *vit, int n, cl_mem image, cl_event upload_ready) {
   cl_kernel kernel = vit->kernel[PACK_PATCHES];
-  SET_ARG(kernel, 0, vit->image);
+  SET_ARG(kernel, 0, image);
   SET_ARG(kernel, 1, vit->patches);
-  launch_1d(vit, kernel, n * (T - 1) * D);
+  const size_t pack_global = (size_t)n * (T - 1) * D;
+  launch(vit, kernel, 1, &pack_global, NULL, -1, upload_ready);
   linear(vit, vit->kernel[LINEAR_BIAS], n * (T - 1), D, D,
          vit->patches, vit->W[1], vit->W[2], vit->patch_tokens, PROFILE_PATCH);
 
@@ -442,7 +514,7 @@ static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
   SET_ARG(kernel, 3, vit->norm);
   if (vit->stage >= 5) {
     const size_t global = rows * LN_THREADS, local = LN_THREADS;
-    launch(vit, kernel, 1, &global, &local, LAYER_NORM);
+    launch(vit, kernel, 1, &global, &local, LAYER_NORM, NULL);
   } else {
     launch_1d(vit, kernel, rows);
   }
@@ -462,7 +534,7 @@ static void attention(const ViT *vit, int n, int w, int cls_only) {
   SET_ARG(kernel, 0, vit->S);
   const size_t softmax_local = vit->stage >= 8 ? SMALL_SOFTMAX_THREADS : SOFTMAX_THREADS;
   const size_t softmax_global = n * HEADS * queries * softmax_local;
-  launch(vit, kernel, 1, &softmax_global, &softmax_local, SOFTMAX_ROWS);
+  launch(vit, kernel, 1, &softmax_global, &softmax_local, SOFTMAX_ROWS, NULL);
 
   kernel = cls_only ? vit->cls_context : vit->kernel[ATTENTION_CONTEXT];
   SET_ARG(kernel, 0, vit->QKV);
@@ -480,7 +552,7 @@ static void residual_add(const ViT *vit, int rows, cl_mem X, cl_mem Y, cl_mem Z,
   SET_ARG(kernel, 1, Y);
   SET_ARG(kernel, 2, Z);
   const size_t global = (size_t)rows * D;
-  launch(vit, kernel, 1, &global, NULL, RESIDUAL_ADD);
+  launch(vit, kernel, 1, &global, NULL, RESIDUAL_ADD, NULL);
 }
 
 static void encoder(const ViT *vit, int n, int layer, cl_mem X, cl_mem Y) {
@@ -513,15 +585,37 @@ static void classify(const ViT *vit, int n, cl_mem X) {
   launch_1d(vit, kernel, n);
 }
 
+static void run_compute_batch(ViT *vit, int n, cl_mem image, int batch_index,
+                             cl_event upload_ready) {
+  vit->trace_batch = batch_index;
+  patch_embedding(vit, n, image, upload_ready);
+  // The first in-order compute command retained its dependency when enqueued.
+  if (upload_ready) CHECK_ERROR(clReleaseEvent(upload_ready));
+  for (int layer = 0; layer < DEPTH; ++layer)
+    encoder(vit, n, layer, vit->X[layer % 2], vit->X[(layer + 1) % 2]);
+  classify(vit, n, vit->X[DEPTH % 2]);
+}
+
+static void copy_staged_results(float **probabilities, const float *staging,
+                                int first_image, int count) {
+  for (int b = 0; b < count; ++b)
+    memcpy(probabilities[first_image + b], staging + (size_t)b * NUM_CLASSES,
+           NUM_CLASSES * sizeof(float));
+}
+
 void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
   if (image->c != IN_CHANS || image->h != IMG_SIZE || image->w != IMG_SIZE)
     fail("ViT-16 expects CHW images of shape 3x224x224");
   ViT vit = {0};
   vit.stage = select_stage();
   vit.batch = select_batch(vit.stage);
+  vit.transfer_pipeline = vit.stage == 12;
   Profile profile = {0};
+  TransferTrace transfer_trace = {0};
   const char *profile_path = getenv("VIT_PROFILE_FILE");
+  const char *trace_path = getenv("VIT_TRANSFER_TRACE_FILE");
   vit.profile = profile_path && *profile_path ? &profile : NULL;
+  vit.transfer_trace = trace_path && *trace_path ? &transfer_trace : NULL;
   const char *timing_path = getenv("VIT_TIMING_FILE");
   const int measure = timing_path && *timing_path;
   const double start = measure ? wall_seconds() : 0.0;
@@ -531,23 +625,106 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
 
   const int cap = vit.batch ? vit.batch : 1;
   const size_t image_bytes = IN_CHANS * IMG_SIZE * IMG_SIZE * sizeof(float);
-  float *outputs = vit.batch ? checked_malloc((size_t)cap * NUM_CLASSES * sizeof(float)) : NULL;
-  for (int i = 0; i < image->n; i += cap) {
-    const int n = image->n - i < cap ? image->n - i : cap;
-    for (int b = 0; b < n; ++b)
-      CHECK_ERROR(clEnqueueWriteBuffer(vit.queue, vit.image, CL_FALSE, b * image_bytes,
-                                      image_bytes, image[i + b].data, 0, NULL, NULL));
-    patch_embedding(&vit, n);
-    for (int layer = 0; layer < DEPTH; ++layer)
-      encoder(&vit, n, layer, vit.X[layer % 2], vit.X[(layer + 1) % 2]);
-    classify(&vit, n, vit.X[DEPTH % 2]);
-    // One blocking read for the whole micro-batch, including the last partial one.
-    CHECK_ERROR(clEnqueueReadBuffer(vit.queue, vit.logits, CL_TRUE, 0,
-                                   (size_t)n * NUM_CLASSES * sizeof(float),
-                                   outputs ? outputs : probabilities[i], 0, NULL, NULL));
-    if (outputs)
-      for (int b = 0; b < n; ++b)
-        memcpy(probabilities[i + b], outputs + b * NUM_CLASSES, NUM_CLASSES * sizeof(float));
+  float *outputs = (vit.batch && !vit.transfer_pipeline)
+      ? checked_malloc((size_t)cap * NUM_CLASSES * sizeof(float)) : NULL;
+  if (!vit.transfer_pipeline) {
+    for (int i = 0; i < image->n; i += cap) {
+      const int n = image->n - i < cap ? image->n - i : cap;
+      const int batch_index = i / cap;
+      vit.trace_batch = batch_index;
+      for (int b = 0; b < n; ++b) {
+        cl_event event = NULL;
+        CHECK_ERROR(clEnqueueWriteBuffer(vit.queue, vit.image, CL_FALSE,
+                                        (size_t)b * image_bytes, image_bytes,
+                                        image[i + b].data, 0, NULL,
+                                        vit.transfer_trace ? &event : NULL));
+        if (vit.transfer_trace) {
+          trace_event(&vit, event, TRACE_UPLOAD, batch_index, 0, b);
+          CHECK_ERROR(clReleaseEvent(event));
+        }
+      }
+      run_compute_batch(&vit, n, vit.image, batch_index, NULL);
+      cl_event read_event = NULL;
+      CHECK_ERROR(clEnqueueReadBuffer(vit.queue, vit.logits, CL_TRUE, 0,
+                                     (size_t)n * NUM_CLASSES * sizeof(float),
+                                     outputs ? outputs : probabilities[i], 0, NULL,
+                                     vit.transfer_trace ? &read_event : NULL));
+      if (vit.transfer_trace) {
+        trace_event(&vit, read_event, TRACE_READ, batch_index, 0, 0);
+        CHECK_ERROR(clReleaseEvent(read_event));
+      }
+      if (outputs) copy_staged_results(probabilities, outputs, i, n);
+    }
+  } else {
+    float *staging[2] = {
+      checked_malloc((size_t)cap * NUM_CLASSES * sizeof(float)),
+      checked_malloc((size_t)cap * NUM_CLASSES * sizeof(float))
+    };
+    cl_event slot_compute_done[2] = {NULL, NULL};
+    cl_event read_events[2] = {NULL, NULL};
+    int read_first_image[2] = {0, 0};
+    int read_count[2] = {0, 0};
+
+    for (int i = 0; i < image->n; i += cap) {
+      const int n = image->n - i < cap ? image->n - i : cap;
+      const int batch_index = i / cap;
+      const int slot = batch_index & 1;
+      cl_mem input = slot ? vit.image_alt : vit.image;
+      vit.trace_batch = batch_index;
+      cl_event upload_ready = NULL;
+      for (int b = 0; b < n; ++b) {
+        const cl_uint wait_count = (b == 0 && slot_compute_done[slot]) ? 1 : 0;
+        const cl_event *wait_events = wait_count ? &slot_compute_done[slot] : NULL;
+        cl_event event = NULL;
+        const int need_event = vit.transfer_trace || b == n - 1;
+        CHECK_ERROR(clEnqueueWriteBuffer(vit.upload_queue, input, CL_FALSE,
+                                        (size_t)b * image_bytes, image_bytes,
+                                        image[i + b].data, wait_count, wait_events,
+                                        need_event ? &event : NULL));
+        if (vit.transfer_trace) trace_event(&vit, event, TRACE_UPLOAD, batch_index, slot, b);
+        if (need_event) {
+          if (b == n - 1) upload_ready = event;
+          else CHECK_ERROR(clReleaseEvent(event));
+        }
+        if (b == 0 && slot_compute_done[slot]) {
+          CHECK_ERROR(clReleaseEvent(slot_compute_done[slot]));
+          slot_compute_done[slot] = NULL;
+        }
+      }
+      // Submit H2D commands before another in-order queue waits on their event.
+      CHECK_ERROR(clFlush(vit.upload_queue));
+      run_compute_batch(&vit, n, input, batch_index, upload_ready);
+      cl_event compute_done = NULL;
+      CHECK_ERROR(clEnqueueMarkerWithWaitList(vit.queue, 0, NULL, &compute_done));
+      // This event is consumed by the upload queue before its input slot is overwritten.
+      CHECK_ERROR(clFlush(vit.queue));
+      slot_compute_done[slot] = compute_done;
+
+      // The compute queue's in-order read from batch i-2 is the only host staging
+      // slot reuse point; wait and copy before the next nonblocking read overwrites it.
+      if (read_events[slot]) {
+        CHECK_ERROR(clWaitForEvents(1, &read_events[slot]));
+        copy_staged_results(probabilities, staging[slot], read_first_image[slot], read_count[slot]);
+        CHECK_ERROR(clReleaseEvent(read_events[slot]));
+      }
+      cl_event read_event = NULL;
+      CHECK_ERROR(clEnqueueReadBuffer(vit.queue, vit.logits, CL_FALSE, 0,
+                                     (size_t)n * NUM_CLASSES * sizeof(float), staging[slot],
+                                     0, NULL, &read_event));
+      if (vit.transfer_trace) trace_event(&vit, read_event, TRACE_READ, batch_index, slot, 0);
+      read_events[slot] = read_event;
+      read_first_image[slot] = i;
+      read_count[slot] = n;
+    }
+    for (int slot = 0; slot < 2; ++slot) {
+      if (read_events[slot]) {
+        CHECK_ERROR(clWaitForEvents(1, &read_events[slot]));
+        copy_staged_results(probabilities, staging[slot], read_first_image[slot], read_count[slot]);
+        CHECK_ERROR(clReleaseEvent(read_events[slot]));
+      }
+      if (slot_compute_done[slot]) CHECK_ERROR(clReleaseEvent(slot_compute_done[slot]));
+      free(staging[slot]);
+    }
   }
   free(outputs);
   const double forward_end = measure ? wall_seconds() : 0.0;
@@ -561,4 +738,9 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
     if (fclose(timing) != 0) { perror(timing_path); exit(EXIT_FAILURE); }
   }
   if (vit.profile) save_profile(&vit, profile_path, image->n);
+  if (vit.transfer_trace) {
+    const char *gpu_env = getenv("VIT_GPU");
+    const int gpu = gpu_env && *gpu_env ? (int)strtol(gpu_env, NULL, 10) : 0;
+    save_transfer_trace(&transfer_trace, trace_path, gpu, vit.stage, image->n);
+  }
 }
