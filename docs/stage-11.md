@@ -23,6 +23,13 @@ On the 4060 Ti, the two FFN kernels together fell from 279.95 to 261.49 ms of GP
 
 A second prototype launched dense K/V tiles plus one strided tile of class queries, skipping the other Q outputs. Compared to the simpler prototype, it saved another 0.10 ms of median forward time on the 5090 and 1.62 ms on the 4060 Ti, but did not improve median full-program time. Stage 11 keeps the existing QKV path rather than adding a special projection kernel. [Prototype wall samples](benchmarks/final-cls-prototype-wall.csv) · [Prototype GPU event samples](benchmarks/final-cls-prototype-events.csv)
 
+## Double buffering opportunities
+
+Stage 11 already alternates two encoder activation buffers between layers. That reuses storage; it does not overlap transfers or prefetch GEMM tiles.
+
+1. **Overlap transfers between batches.** Stage 11 uploads each batch on one in-order queue and waits for a blocking result read before proceeding. Test two device input/output slots so the next batch can upload while the GPU computes the current one. Use OpenCL events to protect slot reuse and preserve image order. Keep per-image uploads for the first comparison: a separate packed-upload experiment did not reliably improve wall time once CPU copying was included. Verify actual overlap with event timestamps and compare forward and full-program wall time, including tail batches, against the current one-queue path.
+2. **Prefetch GEMM tiles.** The tiled kernels stage one A/B tile at a time in local memory. Test alternating two local-memory tile buffers so loading the next K slice can overlap arithmetic on the current one. Start with a large projection such as FC2. Extra local memory, synchronization, or register pressure can cancel the gain; two buffers alone do not prove overlap. Check kernel time and full-model forward time before adopting it.
+
 ## Validation and reproduction
 
 - The course comparator passed all 100 images on both GPUs. All 100,000 probabilities matched Stage 10 bit-for-bit at batch sizes 1–4. A seven-image run at batch 4 also matched and left the output guards untouched. Forcing both wide projections onto their existing 128-work-item fallbacks preserved the same results.
