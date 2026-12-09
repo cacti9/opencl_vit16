@@ -13,7 +13,7 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 2
+#define VIT_MAX_STAGE 3
 #define S_BM 16
 #define S_BN 32
 
