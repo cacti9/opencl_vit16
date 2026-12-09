@@ -21,4 +21,4 @@ Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.
 
 ## Optimization notes
 
-See [Stage 0](docs/stage-0.md) for the optimizations already applied and what to try next.
+See [Stage 0](docs/stage-0.md) for the baseline choices and [Stage 6](docs/stage-6.md) for the FC2 sweep and remaining optimization opportunities. Stage 6 did not change the runtime.

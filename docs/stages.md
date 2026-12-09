@@ -14,6 +14,7 @@ Stages 0–4 change the patch, QKV, attention output and MLP projections, plus `
 | `stage-3` | Explicit `float4` loads/stores, with scalar score stores and safe tails | 16×32 | 4×4 | 32 |
 | `stage-4` | Original study kernels and final geometry | 32×64 | 4×4 | 128 |
 | 5 | [Cooperative LayerNorm](stage-5.md): 128 work-items per token | 32×64 | 4×4 | 128 |
+| 6 (experiment) | [FC2 parameter sweep](stage-6.md): no change adopted | 32×64 retained | 4×4 | 128 |
 
 The tiled stages use `BK=16`. Stage 2 keeps output-tile size fixed, but work-group size changes as each work-item computes more outputs. Stage 4 switches to the unchanged study kernel, so Stage 3 → 4 compares the final geometry **and** loader implementation, not a pure tile-size microbenchmark.
 
@@ -46,6 +47,7 @@ Median seconds over three measured runs per GPU and stage, after one warm-up per
 - Stages 0–4 passed all 100 supplied predictions on both GPUs. Comparing all class probabilities on the first two images against `ViT_seq` gave a maximum absolute error of `2.98e-7` on every stage/GPU pair.
 
 - Stage 5 also passed all 100 predictions on both GPUs. Its LayerNorm GPU time and full-program speedup are in the [Stage 5 report](stage-5.md).
+- Stage 6 is a [parameter-sweep report](stage-6.md), not a runtime option. Stage 5 remains the default.
 
 ## Reproduce
 
