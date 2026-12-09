@@ -13,7 +13,7 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 3
+#define VIT_MAX_STAGE 4
 #define S_BM 16
 #define S_BN 32
 
@@ -161,13 +161,14 @@ static void init_opencl(ViT *vit) {
   vit->queue = clCreateCommandQueue(vit->context, device, 0, &err);
   CHECK_ERROR(err);
 
+  const int study = vit->stage == 4;
   size_t length[3];
-  char *common = get_source_code("kernel_attention_common.cl", &length[0]);
+  char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
   const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
-  char *matmul = get_source_code(path, &length[2]);
+  char *matmul = study ? NULL : get_source_code(path, &length[2]);
   const char *sources[] = {common, model, matmul};
-  vit->program = clCreateProgramWithSource(vit->context, 3, sources, length, &err);
+  vit->program = clCreateProgramWithSource(vit->context, study ? 2 : 3, sources, length, &err);
   CHECK_ERROR(err);
   free(matmul);
   free(model);
@@ -191,7 +192,7 @@ static void init_opencl(ViT *vit) {
   };
   for (int i = 0; i < NUM_KERNELS; ++i) {
     const char *name = kernel_names[i];
-    if (i <= ATTENTION_CONTEXT && stage_matmul_names[i]) name = stage_matmul_names[i];
+    if (!study && i <= ATTENTION_CONTEXT && stage_matmul_names[i]) name = stage_matmul_names[i];
     vit->kernel[i] = clCreateKernel(vit->program, name, &err);
     CHECK_ERROR(err);
   }
@@ -252,8 +253,10 @@ static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, 
     launch(vit, kernel, dims, global, NULL);
     return;
   }
-  const size_t threads = vit->stage == 1 ? S_BM * S_BN : S_BM * S_BN / (TM * TN);
-  const size_t global[] = {((M + S_BM - 1) / S_BM) * threads, (N + S_BN - 1) / S_BN, heads};
+  const size_t bm = vit->stage == 4 ? BM : S_BM;
+  const size_t bn = vit->stage == 4 ? BN : S_BN;
+  const size_t threads = vit->stage == 1 ? bm * bn : bm * bn / (TM * TN);
+  const size_t global[] = {((M + bm - 1) / bm) * threads, (N + bn - 1) / bn, heads};
   const size_t local[] = {threads, 1, 1};
   launch(vit, kernel, dims, global, local);
 }

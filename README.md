@@ -1,6 +1,6 @@
 # OpenCL ViT-B/16 baseline
 
-The full forward pass runs on the GPU, one image at a time. [Stage 0](docs/stage-0.md) uses scalar matrix multiplication: one work-item per output, no local-memory tiling, register blocking, or vector loads/stores. All 12 encoder layers use the same shapes.
+The full forward pass runs on the GPU, one image at a time. All 12 encoder layers use the same shapes. Select a matrix multiplication stage with `VIT_STAGE` (default: 4). See [the stage comparison](docs/stages.md) for what changes and how to measure it.
 
 ## Build and check
 
@@ -9,7 +9,8 @@ Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-VIT_STAGE=0 ./build/vit           # scalar baseline; checks all 100 images
+./build/vit                       # default Stage 4; checks all 100 images
+VIT_STAGE=0 ./build/vit           # scalar baseline
 VIT_GPU=1 ./build/vit             # second OpenCL GPU
 ./build/vit_cpu                   # original sequential forward pass; much slower
 ```
