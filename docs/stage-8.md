@@ -31,7 +31,7 @@ Both GPUs passed all 100 predictions. The largest absolute difference over all 1
 
 [Wall samples](benchmarks/stages-7-8-wall.csv) · [GPU event samples](benchmarks/stages-7-8-events.csv)
 
-A [follow-up FC2 tile sweep](fc2-batched-experiment.md) at `M=788` found different winners on the two GPUs. No FC2 change was adopted.
+Follow-up tile sweeps at `M=788`: [FC2](fc2-batched-experiment.md) found different winners on the two GPUs; [FC1 + GELU](fc1-batched-experiment.md) found one tile that improved forward time on both. Neither report changes the Stage 8 runtime.
 
 ```sh
 python bench_stages.py --gpu 0 1 --stages 7 8 --batch-sizes 4 --repeats 7 --csv /tmp/vit-softmax.csv
