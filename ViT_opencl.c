@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -13,7 +14,8 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 5
+#define VIT_MAX_STAGE 7
+#define DEFAULT_BATCH 4
 #define LN_THREADS 128
 #define S_BM 16
 #define S_BN 32
@@ -73,8 +75,9 @@ typedef struct {
 } Profile;
 
 typedef struct {
-  int stage;
+  int stage, batch;
   Profile *profile;
+  cl_kernel class_norm;
   cl_context context;
   cl_command_queue queue;
   cl_program program;
@@ -92,10 +95,16 @@ static void fail(const char *message) {
 static int select_stage(void) {
   const char *value = getenv("VIT_STAGE");
   if (!value || !*value) return VIT_MAX_STAGE;
-  if (value[1] || value[0] < '0' || value[0] > '0' + VIT_MAX_STAGE) {
-    fprintf(stderr, "VIT_STAGE must be between 0 and %d\n", VIT_MAX_STAGE);
-    exit(EXIT_FAILURE);
-  }
+  if (value[1] || value[0] < '0' || value[0] > '0' + VIT_MAX_STAGE || value[0] == '6')
+    fail("VIT_STAGE must be 0 through 5 or 7 (Stage 6 is a report)");
+  return value[0] - '0';
+}
+
+static int select_batch(int stage) {
+  if (stage != 7) return 0;
+  const char *value = getenv("VIT_BATCH");
+  if (!value || !*value) return DEFAULT_BATCH;
+  if (value[1] || value[0] < '1' || value[0] > '4') fail("VIT_BATCH must be between 1 and 4");
   return value[0] - '0';
 }
 
@@ -182,9 +191,10 @@ static void init_opencl(ViT *vit) {
   char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
   const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
-  char *matmul = study ? NULL : get_source_code(path, &length[2]);
+  char *matmul = vit->batch ? get_source_code("kernel_batched.cl", &length[2])
+      : study ? NULL : get_source_code(path, &length[2]);
   const char *sources[] = {common, model, matmul};
-  vit->program = clCreateProgramWithSource(vit->context, study ? 2 : 3, sources, length, &err);
+  vit->program = clCreateProgramWithSource(vit->context, matmul ? 3 : 2, sources, length, &err);
   CHECK_ERROR(err);
   free(matmul);
   free(model);
@@ -206,11 +216,20 @@ static void init_opencl(ViT *vit) {
   const char *const stage_matmul_names[] = {
     "stage_linear_bias", "stage_linear_gelu", "stage_scores", NULL, "stage_context"
   };
+  const char *const batch_names[NUM_KERNELS] = {
+    NULL, NULL, "batch_scores", NULL, "batch_context", "batch_pack_patches", "batch_token_pos",
+    NULL, NULL, "batch_classifier", "batch_softmax_classes"
+  };
   for (int i = 0; i < NUM_KERNELS; ++i) {
     const char *name = kernel_names[i];
     if (!study && i <= ATTENTION_CONTEXT && stage_matmul_names[i]) name = stage_matmul_names[i];
-    if (vit->stage == 5 && i == LAYER_NORM) name = "layer_norm_group";
+    if (vit->stage >= 5 && i == LAYER_NORM) name = "layer_norm_group";
+    if (vit->batch && batch_names[i]) name = batch_names[i];
     vit->kernel[i] = clCreateKernel(vit->program, name, &err);
+    CHECK_ERROR(err);
+  }
+  if (vit->batch) {
+    vit->class_norm = clCreateKernel(vit->program, "batch_class_norm", &err);
     CHECK_ERROR(err);
   }
 }
@@ -227,18 +246,19 @@ static void init_buffers(ViT *vit, const Network *networks) {
     vit->W[i] = make_buffer(vit, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                             networks[i].size, networks[i].data);
   }
-  vit->image = make_buffer(vit, CL_MEM_READ_ONLY, IN_CHANS * IMG_SIZE * IMG_SIZE, NULL);
-  vit->patches = make_buffer(vit, CL_MEM_READ_WRITE, (T - 1) * D, NULL);
-  vit->patch_tokens = make_buffer(vit, CL_MEM_READ_WRITE, (T - 1) * D, NULL);
-  for (int i = 0; i < 2; ++i) vit->X[i] = make_buffer(vit, CL_MEM_READ_WRITE, T * D, NULL);
-  vit->norm = make_buffer(vit, CL_MEM_READ_WRITE, T * D, NULL);
-  vit->QKV = make_buffer(vit, CL_MEM_READ_WRITE, T * QKV_DIM, NULL);
-  vit->S = make_buffer(vit, CL_MEM_READ_WRITE, HEADS * T * T, NULL);
-  vit->Z = make_buffer(vit, CL_MEM_READ_WRITE, T * D, NULL);
-  vit->branch = make_buffer(vit, CL_MEM_READ_WRITE, T * D, NULL);
-  vit->residual = make_buffer(vit, CL_MEM_READ_WRITE, T * D, NULL);
-  vit->hidden = make_buffer(vit, CL_MEM_READ_WRITE, T * HIDDEN_DIM, NULL);
-  vit->logits = make_buffer(vit, CL_MEM_READ_WRITE, NUM_CLASSES, NULL);
+  const size_t batch = vit->batch ? vit->batch : 1;
+  vit->image = make_buffer(vit, CL_MEM_READ_ONLY, batch * IN_CHANS * IMG_SIZE * IMG_SIZE, NULL);
+  vit->patches = make_buffer(vit, CL_MEM_READ_WRITE, batch * (T - 1) * D, NULL);
+  vit->patch_tokens = make_buffer(vit, CL_MEM_READ_WRITE, batch * (T - 1) * D, NULL);
+  for (int i = 0; i < 2; ++i) vit->X[i] = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * D, NULL);
+  vit->norm = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * D, NULL);
+  vit->QKV = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * QKV_DIM, NULL);
+  vit->S = make_buffer(vit, CL_MEM_READ_WRITE, batch * HEADS * T * T, NULL);
+  vit->Z = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * D, NULL);
+  vit->branch = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * D, NULL);
+  vit->residual = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * D, NULL);
+  vit->hidden = make_buffer(vit, CL_MEM_READ_WRITE, batch * T * HIDDEN_DIM, NULL);
+  vit->logits = make_buffer(vit, CL_MEM_READ_WRITE, batch * NUM_CLASSES, NULL);
 }
 
 static void cleanup(ViT *vit) {
@@ -249,6 +269,7 @@ static void cleanup(ViT *vit) {
     CHECK_ERROR(clReleaseMemObject(scratch[i]));
   for (int i = 0; i < NUM_WEIGHTS; ++i) CHECK_ERROR(clReleaseMemObject(vit->W[i]));
   for (int i = 0; i < NUM_KERNELS; ++i) CHECK_ERROR(clReleaseKernel(vit->kernel[i]));
+  if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
   CHECK_ERROR(clReleaseProgram(vit->program));
   CHECK_ERROR(clReleaseCommandQueue(vit->queue));
   CHECK_ERROR(clReleaseContext(vit->context));
@@ -320,7 +341,7 @@ static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, 
 }
 
 static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
-                   cl_mem A, cl_mem B, cl_mem bias, cl_mem C) {
+                   cl_mem A, cl_mem B, cl_mem bias, cl_mem C, int op) {
   SET_ARG(kernel, 0, M);
   SET_ARG(kernel, 1, K);
   SET_ARG(kernel, 2, N);
@@ -328,35 +349,32 @@ static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
   SET_ARG(kernel, 4, B);
   SET_ARG(kernel, 5, bias);
   SET_ARG(kernel, 6, C);
-  const int op = kernel == vit->kernel[LINEAR_GELU] ? LINEAR_GELU
-      : M == T - 1 ? PROFILE_PATCH : N == QKV_DIM ? PROFILE_QKV
-      : K == HIDDEN_DIM ? PROFILE_FC2 : PROFILE_OUT;
   launch_matmul(vit, kernel, M, N, 0, op);
 }
 
-static void patch_embedding(const ViT *vit) {
+static void patch_embedding(const ViT *vit, int n) {
   cl_kernel kernel = vit->kernel[PACK_PATCHES];
   SET_ARG(kernel, 0, vit->image);
   SET_ARG(kernel, 1, vit->patches);
-  launch_1d(vit, kernel, (T - 1) * D);
-  linear(vit, vit->kernel[LINEAR_BIAS], T - 1, D, D,
-         vit->patches, vit->W[1], vit->W[2], vit->patch_tokens);
+  launch_1d(vit, kernel, n * (T - 1) * D);
+  linear(vit, vit->kernel[LINEAR_BIAS], n * (T - 1), D, D,
+         vit->patches, vit->W[1], vit->W[2], vit->patch_tokens, PROFILE_PATCH);
 
   kernel = vit->kernel[TOKEN_POS];
   SET_ARG(kernel, 0, vit->patch_tokens);
   SET_ARG(kernel, 1, vit->W[0]);
   SET_ARG(kernel, 2, vit->W[3]);
   SET_ARG(kernel, 3, vit->X[0]);
-  launch_1d(vit, kernel, T * D);
+  launch_1d(vit, kernel, n * T * D);
 }
 
 static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
-  cl_kernel kernel = vit->kernel[LAYER_NORM];
+  cl_kernel kernel = w == 148 && vit->batch ? vit->class_norm : vit->kernel[LAYER_NORM];
   SET_ARG(kernel, 0, X);
   SET_ARG(kernel, 1, vit->W[w]);
   SET_ARG(kernel, 2, vit->W[w + 1]);
   SET_ARG(kernel, 3, vit->norm);
-  if (vit->stage == 5) {
+  if (vit->stage >= 5) {
     const size_t global = rows * LN_THREADS, local = LN_THREADS;
     launch(vit, kernel, 1, &global, &local, LAYER_NORM);
   } else {
@@ -364,18 +382,18 @@ static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
   }
 }
 
-static void attention(const ViT *vit, int w) {
-  linear(vit, vit->kernel[LINEAR_BIAS], T, D, QKV_DIM,
-         vit->norm, vit->W[w], vit->W[w + 1], vit->QKV);
+static void attention(const ViT *vit, int n, int w) {
+  linear(vit, vit->kernel[LINEAR_BIAS], n * T, D, QKV_DIM,
+         vit->norm, vit->W[w], vit->W[w + 1], vit->QKV, PROFILE_QKV);
 
   cl_kernel kernel = vit->kernel[SCORES];
   SET_ARG(kernel, 0, vit->QKV);
   SET_ARG(kernel, 1, vit->S);
-  launch_matmul(vit, kernel, T, T, HEADS, SCORES);
+  launch_matmul(vit, kernel, T, T, n * HEADS, SCORES);
 
   kernel = vit->kernel[SOFTMAX_ROWS];
   SET_ARG(kernel, 0, vit->S);
-  const size_t softmax_global = HEADS * T * SOFTMAX_THREADS;
+  const size_t softmax_global = n * HEADS * T * SOFTMAX_THREADS;
   const size_t softmax_local = SOFTMAX_THREADS;
   launch(vit, kernel, 1, &softmax_global, &softmax_local, SOFTMAX_ROWS);
 
@@ -383,53 +401,54 @@ static void attention(const ViT *vit, int w) {
   SET_ARG(kernel, 0, vit->QKV);
   SET_ARG(kernel, 1, vit->S);
   SET_ARG(kernel, 2, vit->Z);
-  launch_matmul(vit, kernel, T, HD, HEADS, ATTENTION_CONTEXT);
+  launch_matmul(vit, kernel, T, HD, n * HEADS, ATTENTION_CONTEXT);
 
-  linear(vit, vit->kernel[LINEAR_BIAS], T, D, D,
-         vit->Z, vit->W[w + 2], vit->W[w + 3], vit->branch);
+  linear(vit, vit->kernel[LINEAR_BIAS], n * T, D, D,
+         vit->Z, vit->W[w + 2], vit->W[w + 3], vit->branch, PROFILE_OUT);
 }
 
-static void residual_add(const ViT *vit, cl_mem X, cl_mem Y, cl_mem Z) {
+static void residual_add(const ViT *vit, int n, cl_mem X, cl_mem Y, cl_mem Z) {
   cl_kernel kernel = vit->kernel[RESIDUAL_ADD];
   SET_ARG(kernel, 0, X);
   SET_ARG(kernel, 1, Y);
   SET_ARG(kernel, 2, Z);
-  launch_1d(vit, kernel, T * D);
+  launch_1d(vit, kernel, n * T * D);
 }
 
-static void encoder(const ViT *vit, int layer, cl_mem X, cl_mem Y) {
+static void encoder(const ViT *vit, int n, int layer, cl_mem X, cl_mem Y) {
   const int w = 4 + layer * 12;
-  layer_norm(vit, T, X, w);
-  attention(vit, w + 2);
-  residual_add(vit, X, vit->branch, vit->residual);
+  layer_norm(vit, n * T, X, w);
+  attention(vit, n, w + 2);
+  residual_add(vit, n, X, vit->branch, vit->residual);
 
-  layer_norm(vit, T, vit->residual, w + 6);
-  linear(vit, vit->kernel[LINEAR_GELU], T, D, HIDDEN_DIM,
-         vit->norm, vit->W[w + 8], vit->W[w + 9], vit->hidden);
-  linear(vit, vit->kernel[LINEAR_BIAS], T, HIDDEN_DIM, D,
-         vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch);
-  residual_add(vit, vit->residual, vit->branch, Y);
+  layer_norm(vit, n * T, vit->residual, w + 6);
+  linear(vit, vit->kernel[LINEAR_GELU], n * T, D, HIDDEN_DIM,
+         vit->norm, vit->W[w + 8], vit->W[w + 9], vit->hidden, LINEAR_GELU);
+  linear(vit, vit->kernel[LINEAR_BIAS], n * T, HIDDEN_DIM, D,
+         vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch, PROFILE_FC2);
+  residual_add(vit, n, vit->residual, vit->branch, Y);
 }
 
-static void classify(const ViT *vit, cl_mem X) {
-  layer_norm(vit, 1, X, 148);  // Only row 0 (the class token).
+static void classify(const ViT *vit, int n, cl_mem X) {
+  layer_norm(vit, n, X, 148);  // Only the class token from each image.
   cl_kernel kernel = vit->kernel[CLASSIFIER];
   SET_ARG(kernel, 0, vit->norm);
   SET_ARG(kernel, 1, vit->W[150]);
   SET_ARG(kernel, 2, vit->W[151]);
   SET_ARG(kernel, 3, vit->logits);
-  launch_1d(vit, kernel, NUM_CLASSES);
+  launch_1d(vit, kernel, n * NUM_CLASSES);
 
   kernel = vit->kernel[SOFTMAX_CLASSES];
   SET_ARG(kernel, 0, vit->logits);
-  launch_1d(vit, kernel, 1);
+  launch_1d(vit, kernel, n);
 }
 
 void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
   if (image->c != IN_CHANS || image->h != IMG_SIZE || image->w != IMG_SIZE)
     fail("ViT-16 expects CHW images of shape 3x224x224");
-  ViT vit;
+  ViT vit = {0};
   vit.stage = select_stage();
+  vit.batch = select_batch(vit.stage);
   Profile profile = {0};
   const char *profile_path = getenv("VIT_PROFILE_FILE");
   vit.profile = profile_path && *profile_path ? &profile : NULL;
@@ -440,18 +459,27 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
   init_buffers(&vit, networks);
   const double setup_end = measure ? wall_seconds() : 0.0;
 
-  for (int i = 0; i < image->n; ++i) {
-    CHECK_ERROR(clEnqueueWriteBuffer(vit.queue, vit.image, CL_FALSE, 0,
-                                    IN_CHANS * IMG_SIZE * IMG_SIZE * sizeof(float),
-                                    image[i].data, 0, NULL, NULL));
-    patch_embedding(&vit);
+  const int cap = vit.batch ? vit.batch : 1;
+  const size_t image_bytes = IN_CHANS * IMG_SIZE * IMG_SIZE * sizeof(float);
+  float *outputs = vit.batch ? checked_malloc((size_t)cap * NUM_CLASSES * sizeof(float)) : NULL;
+  for (int i = 0; i < image->n; i += cap) {
+    const int n = image->n - i < cap ? image->n - i : cap;
+    for (int b = 0; b < n; ++b)
+      CHECK_ERROR(clEnqueueWriteBuffer(vit.queue, vit.image, CL_FALSE, b * image_bytes,
+                                      image_bytes, image[i + b].data, 0, NULL, NULL));
+    patch_embedding(&vit, n);
     for (int layer = 0; layer < DEPTH; ++layer)
-      encoder(&vit, layer, vit.X[layer % 2], vit.X[(layer + 1) % 2]);
-    classify(&vit, vit.X[DEPTH % 2]);
-    // One in-order queue; no intermediate waits. The blocking read ends the image.
+      encoder(&vit, n, layer, vit.X[layer % 2], vit.X[(layer + 1) % 2]);
+    classify(&vit, n, vit.X[DEPTH % 2]);
+    // One blocking read for the whole micro-batch, including the last partial one.
     CHECK_ERROR(clEnqueueReadBuffer(vit.queue, vit.logits, CL_TRUE, 0,
-                                   NUM_CLASSES * sizeof(float), probabilities[i], 0, NULL, NULL));
+                                   (size_t)n * NUM_CLASSES * sizeof(float),
+                                   outputs ? outputs : probabilities[i], 0, NULL, NULL));
+    if (outputs)
+      for (int b = 0; b < n; ++b)
+        memcpy(probabilities[i + b], outputs + b * NUM_CLASSES, NUM_CLASSES * sizeof(float));
   }
+  free(outputs);
   const double forward_end = measure ? wall_seconds() : 0.0;
   cleanup(&vit);
   if (measure) {

@@ -38,7 +38,7 @@ __kernel void layer_norm(__global const float *X, __global const float *weight,
   for (int i = 0; i < D; ++i) Y[i] = (X[i] - mean) * inv_std * weight[i] + bias[i];
 }
 
-#if VIT_STAGE == 5
+#if VIT_STAGE >= 5
 #define LN_THREADS 128
 
 // One group per token. Each lane keeps its six input features for the store.
