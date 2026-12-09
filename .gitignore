@@ -1,0 +1,19 @@
+# Build artifacts
+*.o
+*.obj
+*.exe
+*.out
+*.pdb
+*.ilk
+.vs/
+opencl_attention_test/attention_bench
+
+# Program output
+Data/opencl_result.txt
+Results/
+# Keep the reference answer file tracked.
+!Data/answer_result.txt
+
+# OS / editor
+.DS_Store
+*.swp
