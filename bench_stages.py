@@ -30,7 +30,7 @@ def run(exe, gpu, stage, batch, timing, expected):
     env = dict(os.environ, VIT_GPU=str(gpu), VIT_STAGE=str(stage), VIT_TIMING_FILE=str(timing))
     env.pop("VIT_PROFILE_FILE", None)  # Measure the normal, unprofiled queue.
     env.pop("VIT_BATCH", None)
-    if stage == 7:
+    if stage >= 7:
         env["VIT_BATCH"] = str(batch)
     start = time.perf_counter()
     process = subprocess.run([str(exe)], cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -54,10 +54,10 @@ def run(exe, gpu, stage, batch, timing, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", type=int, nargs="+", default=[0])
-    stages = [0, 1, 2, 3, 4, 5, 7]
+    stages = [0, 1, 2, 3, 4, 5, 7, 8]
     parser.add_argument("--stages", type=int, nargs="+", default=stages, choices=stages)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[4], choices=range(1, 5),
-                        help="Batch sizes to test for Stage 7 (default: 4)")
+                        help="Batch sizes to test for Stages 7 and 8 (default: 4)")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--exe", type=Path, default=ROOT / "build/vit")
     parser.add_argument("--csv", type=Path, required=True)
@@ -66,7 +66,7 @@ def main():
             or len(set(args.batch_sizes)) != len(args.batch_sizes)):
         parser.error("Use at least one repeat and list each stage and batch size only once")
     cases = [(stage, batch) for stage in args.stages
-             for batch in (args.batch_sizes if stage == 7 else [1])]
+             for batch in (args.batch_sizes if stage >= 7 else [1])]
     expected = predictions(ROOT / "Data/answer_result.txt")
     if len(expected) != 100:
         raise RuntimeError("Expected the course's 100-image answer file")

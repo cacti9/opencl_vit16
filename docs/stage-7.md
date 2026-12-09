@@ -58,6 +58,6 @@ Fusion removed **600, 312, and 168 launches** at batch sizes 4, 8, and 16, respe
 | Priority | Experiment | What to check |
 |---|---|---|
 | 1 | **Tune FC1/FC2 for batched shapes.** The Stage 6 sweep used `M=197`; Stage 7 uses `M=788` at batch 4. FC1 and FC2 together account for about 86 ms on the 5090 and 295 ms on the 4060 Ti in the batch-4 kernel-event profile. | Try projection-specific tiles at `M=788`, and keep a candidate only if it improves matched full-program time. |
-| 2 | **Tune the existing row softmax.** Test 128 or 64 work-items per row versus 256. If needed, keep exponents in private registers until the final store. | Compare softmax GPU time and whole-program wall time. Softmax sums to about 33 ms on the 4060 Ti at batch 4. |
+| 2 | **Tune the existing row softmax.** Adopted in [Stage 8](stage-8.md): 64 work-items per row with private intermediate values. | The forward loop was faster on both GPUs; see the Stage 8 report for full-program results. |
 | 3 | **Reduce or overlap transfers if measurements justify it.** The host still enqueues one upload per image. Try a single upload from a packed batch, then consider double buffering. | Include the CPU packing cost. Measure overlap with events and keep the original one-queue path as the control. |
 | 4 | **Defer patch and classifier tuning.** Consider implicit patch gathering or cooperative classifier reductions only after the larger costs above. | Profile first; the current Stage 7 profile gives these relatively little room to improve total time. |

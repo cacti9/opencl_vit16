@@ -14,7 +14,7 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 7
+#define VIT_MAX_STAGE 8
 #define DEFAULT_BATCH 4
 #define LN_THREADS 128
 #define S_BM 16
@@ -27,6 +27,7 @@
 #define TN 4
 #define NUM_THREADS ((BM * BN) / (TM * TN))
 #define SOFTMAX_THREADS 256
+#define SMALL_SOFTMAX_THREADS 64
 #define T 197
 #define D 768
 #define HD 64
@@ -96,12 +97,12 @@ static int select_stage(void) {
   const char *value = getenv("VIT_STAGE");
   if (!value || !*value) return VIT_MAX_STAGE;
   if (value[1] || value[0] < '0' || value[0] > '0' + VIT_MAX_STAGE || value[0] == '6')
-    fail("VIT_STAGE must be 0 through 5 or 7 (Stage 6 is a report)");
+    fail("VIT_STAGE must be 0 through 5, 7, or 8 (Stage 6 is a report)");
   return value[0] - '0';
 }
 
 static int select_batch(int stage) {
-  if (stage != 7) return 0;
+  if (stage < 7) return 0;
   const char *value = getenv("VIT_BATCH");
   if (!value || !*value) return DEFAULT_BATCH;
   if (value[1] || value[0] < '1' || value[0] > '4') fail("VIT_BATCH must be between 1 and 4");
@@ -187,15 +188,18 @@ static void init_opencl(ViT *vit) {
   CHECK_ERROR(err);
 
   const int study = vit->stage >= 4;
-  size_t length[3];
+  size_t length[4];
   char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
   const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
   char *matmul = vit->batch ? get_source_code("kernel_batched.cl", &length[2])
       : study ? NULL : get_source_code(path, &length[2]);
-  const char *sources[] = {common, model, matmul};
-  vit->program = clCreateProgramWithSource(vit->context, matmul ? 3 : 2, sources, length, &err);
+  char *softmax = vit->stage == 8 ? get_source_code("kernel_softmax.cl", &length[3]) : NULL;
+  const char *sources[] = {common, model, matmul, softmax};
+  vit->program = clCreateProgramWithSource(vit->context, softmax ? 4 : matmul ? 3 : 2,
+                                          sources, length, &err);
   CHECK_ERROR(err);
+  free(softmax);
   free(matmul);
   free(model);
   free(common);
@@ -225,6 +229,7 @@ static void init_opencl(ViT *vit) {
     if (!study && i <= ATTENTION_CONTEXT && stage_matmul_names[i]) name = stage_matmul_names[i];
     if (vit->stage >= 5 && i == LAYER_NORM) name = "layer_norm_group";
     if (vit->batch && batch_names[i]) name = batch_names[i];
+    if (vit->stage == 8 && i == SOFTMAX_ROWS) name = "softmax_rows_small";
     vit->kernel[i] = clCreateKernel(vit->program, name, &err);
     CHECK_ERROR(err);
   }
@@ -393,8 +398,8 @@ static void attention(const ViT *vit, int n, int w) {
 
   kernel = vit->kernel[SOFTMAX_ROWS];
   SET_ARG(kernel, 0, vit->S);
-  const size_t softmax_global = n * HEADS * T * SOFTMAX_THREADS;
-  const size_t softmax_local = SOFTMAX_THREADS;
+  const size_t softmax_local = vit->stage == 8 ? SMALL_SOFTMAX_THREADS : SOFTMAX_THREADS;
+  const size_t softmax_global = n * HEADS * T * softmax_local;
   launch(vit, kernel, 1, &softmax_global, &softmax_local, SOFTMAX_ROWS);
 
   kernel = vit->kernel[ATTENTION_CONTEXT];

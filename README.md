@@ -1,16 +1,17 @@
 # OpenCL ViT-B/16 baseline
 
-The full forward pass runs on the GPU. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 7, [micro-batching](docs/stage-7.md)). Attention stays separate for each image. See [the stage comparison](docs/stages.md) for results.
+The full forward pass runs on the GPU. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 8, [tuned softmax](docs/stage-8.md) with [micro-batching](docs/stage-7.md)). Attention stays separate for each image. See [the stage comparison](docs/stages.md) for results.
 
 ## Build and check
 
-Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, and both kernel sources. Install OpenCL development headers, the ICD loader, and a GPU driver/runtime.
+Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, and the kernel sources. Install OpenCL development headers, the ICD loader, and a GPU driver/runtime.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/vit                       # default Stage 7, batch size 4; checks all 100 images
-VIT_BATCH=2 ./build/vit           # Stage 7, batch size 2
+./build/vit                       # default Stage 8, batch size 4; checks all 100 images
+VIT_BATCH=2 ./build/vit           # Stage 8, batch size 2
+VIT_STAGE=7 ./build/vit           # micro-batched path with original softmax
 VIT_STAGE=5 ./build/vit           # original one-image path
 VIT_STAGE=0 ./build/vit           # scalar baseline
 VIT_GPU=1 ./build/vit             # second OpenCL GPU
