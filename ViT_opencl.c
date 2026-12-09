@@ -13,7 +13,8 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 4
+#define VIT_MAX_STAGE 5
+#define LN_THREADS 128
 #define S_BM 16
 #define S_BN 32
 
@@ -58,8 +59,22 @@ static const char *const kernel_names[NUM_KERNELS] = {
   "pack_patches", "token_pos", "layer_norm", "residual_add", "classifier", "softmax_classes"
 };
 
+enum { PROFILE_PATCH = NUM_KERNELS, PROFILE_QKV, PROFILE_OUT, PROFILE_FC2, NUM_PROFILE_OPS };
+static const char *const projection_names[] = {"patch_projection", "qkv_projection", "out_projection", "fc2"};
+
+typedef struct {
+  cl_event event;
+  int op;
+} ProfileEvent;
+
+typedef struct {
+  ProfileEvent *events;
+  size_t count, capacity;
+} Profile;
+
 typedef struct {
   int stage;
+  Profile *profile;
   cl_context context;
   cl_command_queue queue;
   cl_program program;
@@ -158,10 +173,11 @@ static void init_opencl(ViT *vit) {
   cl_int err;
   vit->context = clCreateContext(NULL, 1, &device, NULL, NULL, &err);
   CHECK_ERROR(err);
-  vit->queue = clCreateCommandQueue(vit->context, device, 0, &err);
+  const cl_command_queue_properties properties = vit->profile ? CL_QUEUE_PROFILING_ENABLE : 0;
+  vit->queue = clCreateCommandQueue(vit->context, device, properties, &err);
   CHECK_ERROR(err);
 
-  const int study = vit->stage == 4;
+  const int study = vit->stage >= 4;
   size_t length[3];
   char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
@@ -193,6 +209,7 @@ static void init_opencl(ViT *vit) {
   for (int i = 0; i < NUM_KERNELS; ++i) {
     const char *name = kernel_names[i];
     if (!study && i <= ATTENTION_CONTEXT && stage_matmul_names[i]) name = stage_matmul_names[i];
+    if (vit->stage == 5 && i == LAYER_NORM) name = "layer_norm_group";
     vit->kernel[i] = clCreateKernel(vit->program, name, &err);
     CHECK_ERROR(err);
   }
@@ -238,27 +255,68 @@ static void cleanup(ViT *vit) {
 }
 
 static void launch(const ViT *vit, cl_kernel kernel, cl_uint dims,
-                   const size_t *global, const size_t *local) {
-  CHECK_ERROR(clEnqueueNDRangeKernel(vit->queue, kernel, dims, NULL, global, local, 0, NULL, NULL));
+                   const size_t *global, const size_t *local, int op) {
+  cl_event *event = NULL;
+  Profile *p = vit->profile;
+  if (p) {
+    if (p->count == p->capacity) {
+      size_t capacity = p->capacity ? 2 * p->capacity : 256;
+      ProfileEvent *events = realloc(p->events, capacity * sizeof(*events));
+      if (!events) fail("Could not grow the OpenCL event trace");
+      p->events = events;
+      p->capacity = capacity;
+    }
+    if (op < 0) {
+      for (op = 0; op < NUM_KERNELS && vit->kernel[op] != kernel; ++op) {}
+      if (op == NUM_KERNELS) fail("Unknown kernel in OpenCL event trace");
+    }
+    p->events[p->count].op = op;
+    event = &p->events[p->count++].event;
+  }
+  CHECK_ERROR(clEnqueueNDRangeKernel(vit->queue, kernel, dims, NULL, global, local, 0, NULL, event));
+}
+
+static void save_profile(const ViT *vit, const char *path, int images) {
+  size_t calls[NUM_PROFILE_OPS] = {0};
+  cl_ulong ns[NUM_PROFILE_OPS] = {0};
+  Profile *p = vit->profile;
+  for (size_t i = 0; i < p->count; ++i) {
+    const ProfileEvent entry = p->events[i];
+    cl_ulong start, end;
+    CHECK_ERROR(clGetEventProfilingInfo(entry.event, CL_PROFILING_COMMAND_START, sizeof(start), &start, NULL));
+    CHECK_ERROR(clGetEventProfilingInfo(entry.event, CL_PROFILING_COMMAND_END, sizeof(end), &end, NULL));
+    CHECK_ERROR(clReleaseEvent(entry.event));
+    ++calls[entry.op];
+    ns[entry.op] += end - start;
+  }
+  free(p->events);
+  FILE *file = fopen(path, "w");
+  if (!file) { perror(path); exit(EXIT_FAILURE); }
+  fprintf(file, "stage,images,operation,calls,total_ms\n");
+  for (int i = 0; i < NUM_PROFILE_OPS; ++i) if (calls[i]) {
+    const char *name = i < NUM_KERNELS ? kernel_names[i] : projection_names[i - NUM_KERNELS];
+    fprintf(file, "%d,%d,%s,%zu,%.6f\n", vit->stage, images, name, calls[i], (double)ns[i] / 1e6);
+  }
+  if (fclose(file) != 0) { perror(path); exit(EXIT_FAILURE); }
 }
 
 static void launch_1d(const ViT *vit, cl_kernel kernel, size_t n) {
-  launch(vit, kernel, 1, &n, NULL);
+  launch(vit, kernel, 1, &n, NULL, -1);
 }
 
-static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, size_t heads) {
+static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, size_t heads, int op) {
   const cl_uint dims = heads ? 3 : 2;
   if (vit->stage == 0) {
     const size_t global[] = {N, M, heads};
-    launch(vit, kernel, dims, global, NULL);
+    launch(vit, kernel, dims, global, NULL, op);
     return;
   }
-  const size_t bm = vit->stage == 4 ? BM : S_BM;
-  const size_t bn = vit->stage == 4 ? BN : S_BN;
+  const size_t bm = vit->stage >= 4 ? BM : S_BM;
+  const size_t bn = vit->stage >= 4 ? BN : S_BN;
   const size_t threads = vit->stage == 1 ? bm * bn : bm * bn / (TM * TN);
   const size_t global[] = {((M + bm - 1) / bm) * threads, (N + bn - 1) / bn, heads};
   const size_t local[] = {threads, 1, 1};
-  launch(vit, kernel, dims, global, local);
+  launch(vit, kernel, dims, global, local, op);
 }
 
 static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
@@ -270,7 +328,10 @@ static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
   SET_ARG(kernel, 4, B);
   SET_ARG(kernel, 5, bias);
   SET_ARG(kernel, 6, C);
-  launch_matmul(vit, kernel, M, N, 0);
+  const int op = kernel == vit->kernel[LINEAR_GELU] ? LINEAR_GELU
+      : M == T - 1 ? PROFILE_PATCH : N == QKV_DIM ? PROFILE_QKV
+      : K == HIDDEN_DIM ? PROFILE_FC2 : PROFILE_OUT;
+  launch_matmul(vit, kernel, M, N, 0, op);
 }
 
 static void patch_embedding(const ViT *vit) {
@@ -295,7 +356,12 @@ static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
   SET_ARG(kernel, 1, vit->W[w]);
   SET_ARG(kernel, 2, vit->W[w + 1]);
   SET_ARG(kernel, 3, vit->norm);
-  launch_1d(vit, kernel, rows);
+  if (vit->stage == 5) {
+    const size_t global = rows * LN_THREADS, local = LN_THREADS;
+    launch(vit, kernel, 1, &global, &local, LAYER_NORM);
+  } else {
+    launch_1d(vit, kernel, rows);
+  }
 }
 
 static void attention(const ViT *vit, int w) {
@@ -305,19 +371,19 @@ static void attention(const ViT *vit, int w) {
   cl_kernel kernel = vit->kernel[SCORES];
   SET_ARG(kernel, 0, vit->QKV);
   SET_ARG(kernel, 1, vit->S);
-  launch_matmul(vit, kernel, T, T, HEADS);
+  launch_matmul(vit, kernel, T, T, HEADS, SCORES);
 
   kernel = vit->kernel[SOFTMAX_ROWS];
   SET_ARG(kernel, 0, vit->S);
   const size_t softmax_global = HEADS * T * SOFTMAX_THREADS;
   const size_t softmax_local = SOFTMAX_THREADS;
-  launch(vit, kernel, 1, &softmax_global, &softmax_local);
+  launch(vit, kernel, 1, &softmax_global, &softmax_local, SOFTMAX_ROWS);
 
   kernel = vit->kernel[ATTENTION_CONTEXT];
   SET_ARG(kernel, 0, vit->QKV);
   SET_ARG(kernel, 1, vit->S);
   SET_ARG(kernel, 2, vit->Z);
-  launch_matmul(vit, kernel, T, HD, HEADS);
+  launch_matmul(vit, kernel, T, HD, HEADS, ATTENTION_CONTEXT);
 
   linear(vit, vit->kernel[LINEAR_BIAS], T, D, D,
          vit->Z, vit->W[w + 2], vit->W[w + 3], vit->branch);
@@ -364,6 +430,9 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
     fail("ViT-16 expects CHW images of shape 3x224x224");
   ViT vit;
   vit.stage = select_stage();
+  Profile profile = {0};
+  const char *profile_path = getenv("VIT_PROFILE_FILE");
+  vit.profile = profile_path && *profile_path ? &profile : NULL;
   const char *timing_path = getenv("VIT_TIMING_FILE");
   const int measure = timing_path && *timing_path;
   const double start = measure ? wall_seconds() : 0.0;
@@ -393,4 +462,5 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
             vit.stage, image->n, setup_end - start, forward_end - setup_end, end - forward_end);
     if (fclose(timing) != 0) { perror(timing_path); exit(EXIT_FAILURE); }
   }
+  if (vit.profile) save_profile(&vit, profile_path, image->n);
 }

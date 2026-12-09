@@ -28,6 +28,7 @@ def run(exe, gpu, stage, timing, expected):
     timing.unlink(missing_ok=True)
     output = ROOT / "Data/opencl_result.txt"
     env = dict(os.environ, VIT_GPU=str(gpu), VIT_STAGE=str(stage), VIT_TIMING_FILE=str(timing))
+    env.pop("VIT_PROFILE_FILE", None)  # Measure the normal, unprofiled queue.
     start = time.perf_counter()
     process = subprocess.run([str(exe)], cwd=ROOT, env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE)
@@ -50,7 +51,7 @@ def run(exe, gpu, stage, timing, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", type=int, nargs="+", default=[0])
-    parser.add_argument("--stages", type=int, nargs="+", default=list(range(5)), choices=range(5))
+    parser.add_argument("--stages", type=int, nargs="+", default=list(range(6)), choices=range(6))
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--exe", type=Path, default=ROOT / "build/vit")
     parser.add_argument("--csv", type=Path, required=True)

@@ -1,6 +1,6 @@
 # OpenCL ViT-B/16 baseline
 
-The full forward pass runs on the GPU, one image at a time. All 12 encoder layers use the same shapes. Select a matrix multiplication stage with `VIT_STAGE` (default: 4). See [the stage comparison](docs/stages.md) for what changes and how to measure it.
+The full forward pass runs on the GPU, one image at a time. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 5). See [the matmul stages](docs/stages.md) and [cooperative LayerNorm](docs/stage-5.md) for results.
 
 ## Build and check
 
@@ -9,7 +9,7 @@ Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/vit                       # default Stage 4; checks all 100 images
+./build/vit                       # default Stage 5; checks all 100 images
 VIT_STAGE=0 ./build/vit           # scalar baseline
 VIT_GPU=1 ./build/vit             # second OpenCL GPU
 ./build/vit_cpu                   # original sequential forward pass; much slower
@@ -17,7 +17,7 @@ VIT_GPU=1 ./build/vit             # second OpenCL GPU
 
 Windows: use CMake with a recent MSVC and an OpenCL SDK, then run `.\build\Release\vit.exe` from the project root. If CMake cannot find the SDK, set `OpenCL_INCLUDE_DIR` and `OpenCL_LIBRARY` to its include directory and import library.
 
-Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.c` in place of `ViT_seq.c`, so the same call runs on OpenCL without changing the driver's output. The original `clock()` timer is not a portable wall-time measurement. Set `VIT_TIMING_FILE=/path/to/timing.csv` to record monotonic wall time for OpenCL setup, the full forward loop (including image transfers), and cleanup. Use an external wall timer to include file I/O and comparison.
+Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.c` in place of `ViT_seq.c`, so the same call runs on OpenCL without changing the driver's output. The original `clock()` timer is not a portable wall-time measurement. Set `VIT_TIMING_FILE=/path/to/timing.csv` to record monotonic wall time for OpenCL setup, the full forward loop (including image transfers), and cleanup. Use an external wall timer to include file I/O and comparison. Separately, `VIT_PROFILE_FILE=/path/to/events.csv` records summed OpenCL kernel times per operation.
 
 ## Optimization notes
 

@@ -38,6 +38,40 @@ __kernel void layer_norm(__global const float *X, __global const float *weight,
   for (int i = 0; i < D; ++i) Y[i] = (X[i] - mean) * inv_std * weight[i] + bias[i];
 }
 
+#if VIT_STAGE == 5
+#define LN_THREADS 128
+
+// One group per token. Each lane keeps its six input features for the store.
+__attribute__((reqd_work_group_size(LN_THREADS, 1, 1)))
+__kernel void layer_norm_group(__global const float *X, __global const float *weight,
+                               __global const float *bias, __global float *Y) {
+  const int row = get_group_id(0), lane = get_local_id(0);
+  X += row * D;
+  Y += row * D;
+  __local float2 scratch[LN_THREADS];
+  float x[D / LN_THREADS];
+  float sum = 0.0f, sum_sq = 0.0f;
+  for (int j = 0; j < D / LN_THREADS; ++j) {
+    x[j] = X[lane + j * LN_THREADS];
+    sum += x[j];
+    sum_sq += x[j] * x[j];
+  }
+  scratch[lane] = (float2)(sum, sum_sq);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int s = LN_THREADS / 2; s; s /= 2) {
+    if (lane < s) scratch[lane] += scratch[lane + s];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float mean = scratch[0].x / D;
+  const float var = scratch[0].y / D - mean * mean;
+  const float inv_std = 1.0f / sqrt(var + 1e-6f);
+  for (int j = 0; j < D / LN_THREADS; ++j) {
+    const int i = lane + j * LN_THREADS;
+    Y[i] = (x[j] - mean) * inv_std * weight[i] + bias[i];
+  }
+}
+#endif
+
 __kernel void residual_add(__global const float *X, __global const float *Y,
                            __global float *Z) {
   const int i = get_global_id(0);
