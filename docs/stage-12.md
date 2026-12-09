@@ -36,4 +36,4 @@ python bench_stages.py --gpu 0 1 --stages 11 12 --batch-sizes 4 --repeats 9 --cs
 VIT_GPU=1 VIT_STAGE=12 VIT_TRANSFER_TRACE_FILE=/tmp/vit-stage12-trace.csv ./build/vit
 ```
 
-Trace runs enable profiling and should be kept separate from wall-time runs. GEMM tile prefetching is a [separate opportunity](stage-11.md#double-buffering-opportunities) and was not tested here.
+Trace runs enable profiling and should be kept separate from wall-time runs. [Stage 13](stage-13.md) tests GEMM tile prefetching separately, using Stage 11's single-queue schedule.

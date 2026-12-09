@@ -15,7 +15,7 @@
 
 // Each Git stage defaults to the newest implementation it contains.
 #define VIT_DEFAULT_STAGE 11
-#define VIT_MAX_STAGE 12
+#define VIT_MAX_STAGE 13
 #define DEFAULT_BATCH 4
 #define LN_THREADS 128
 #define S_BM 16
@@ -65,8 +65,10 @@ static const char *const kernel_names[NUM_KERNELS] = {
   "pack_patches", "token_pos", "layer_norm", "residual_add", "classifier", "softmax_classes"
 };
 
-enum { PROFILE_PATCH = NUM_KERNELS, PROFILE_QKV, PROFILE_OUT, PROFILE_FC2, NUM_PROFILE_OPS };
-static const char *const projection_names[] = {"patch_projection", "qkv_projection", "out_projection", "fc2"};
+enum { PROFILE_PATCH = NUM_KERNELS, PROFILE_QKV, PROFILE_OUT, PROFILE_FC2, PROFILE_FC2_PREFETCH, NUM_PROFILE_OPS };
+static const char *const projection_names[] = {
+  "patch_projection", "qkv_projection", "out_projection", "fc2", "fc2_prefetch"
+};
 
 typedef struct {
   cl_event event;
@@ -92,7 +94,7 @@ typedef struct {
   int stage, batch, transfer_pipeline, trace_batch;
   Profile *profile;
   TransferTrace *transfer_trace;
-  cl_kernel class_norm, wide_fc1, wide_qkv;
+  cl_kernel class_norm, wide_fc1, wide_qkv, fc2_prefetch;
   cl_kernel cls_scores, cls_context, cls_residual;
   cl_context context;
   cl_command_queue queue, upload_queue;
@@ -130,7 +132,7 @@ static int select_stage(void) {
   errno = 0;
   const long stage = strtol(value, &end, 10);
   if (errno || end == value || *end || stage < 0 || stage > VIT_MAX_STAGE || stage == 6)
-    fail("VIT_STAGE must be 0 through 5 or 7 through 12 (Stage 6 is a report)");
+    fail("VIT_STAGE must be 0 through 5 or 7 through 13 (Stage 6 is a report)");
   return (int)stage;
 }
 
@@ -261,7 +263,7 @@ static void init_opencl(ViT *vit) {
   }
 
   const int study = vit->stage >= 4;
-  size_t length[6];
+  size_t length[7];
   char *common = get_source_code(study ? "kernel_merge.cl" : "kernel_attention_common.cl", &length[0]);
   char *model = get_source_code("kernel.cl", &length[1]);
   const char *path = vit->stage == 0 ? "kernel_scalar.cl" : "kernel_tiled.cl";
@@ -270,10 +272,13 @@ static void init_opencl(ViT *vit) {
   char *softmax = vit->stage >= 8 ? get_source_code("kernel_softmax.cl", &length[3]) : NULL;
   char *fc1 = vit->stage >= 9 ? get_source_code("kernel_fc1.cl", &length[4]) : NULL;
   char *cls = vit->stage >= 11 ? get_source_code("kernel_final_cls.cl", &length[5]) : NULL;
-  const char *sources[] = {common, model, matmul, softmax, fc1, cls};
-  const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL) + (cls != NULL);
+  char *prefetch = vit->stage == 13 ? get_source_code("kernel_fc2_prefetch.cl", &length[6]) : NULL;
+  const char *sources[] = {common, model, matmul, softmax, fc1, cls, prefetch};
+  const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL) +
+                               (cls != NULL) + (prefetch != NULL);
   vit->program = clCreateProgramWithSource(vit->context, source_count, sources, length, &err);
   CHECK_ERROR(err);
+  free(prefetch);
   free(cls);
   free(fc1);
   free(softmax);
@@ -322,6 +327,10 @@ static void init_opencl(ViT *vit) {
     CHECK_ERROR(err);
   }
   if (vit->stage >= 9) select_wide_projections(vit, device);
+  if (vit->stage == 13) {
+    vit->fc2_prefetch = clCreateKernel(vit->program, "linear_prefetch", &err);
+    CHECK_ERROR(err);
+  }
 }
 
 static cl_mem make_buffer(const ViT *vit, cl_mem_flags flags, size_t n, float *data) {
@@ -364,6 +373,7 @@ static void cleanup(ViT *vit) {
   if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
   if (vit->wide_fc1) CHECK_ERROR(clReleaseKernel(vit->wide_fc1));
   if (vit->wide_qkv) CHECK_ERROR(clReleaseKernel(vit->wide_qkv));
+  if (vit->fc2_prefetch) CHECK_ERROR(clReleaseKernel(vit->fc2_prefetch));
   if (vit->cls_scores) CHECK_ERROR(clReleaseKernel(vit->cls_scores));
   if (vit->cls_context) CHECK_ERROR(clReleaseKernel(vit->cls_context));
   if (vit->cls_residual) CHECK_ERROR(clReleaseKernel(vit->cls_residual));
@@ -566,8 +576,10 @@ static void encoder(const ViT *vit, int n, int layer, cl_mem X, cl_mem Y) {
   layer_norm(vit, rows, vit->residual, w + 6);
   linear(vit, vit->kernel[LINEAR_GELU], rows, D, HIDDEN_DIM,
          vit->norm, vit->W[w + 8], vit->W[w + 9], vit->hidden, LINEAR_GELU);
-  linear(vit, vit->kernel[LINEAR_BIAS], rows, HIDDEN_DIM, D,
-         vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch, PROFILE_FC2);
+  const int prefetch_fc2 = vit->fc2_prefetch && !cls_only;
+  linear(vit, prefetch_fc2 ? vit->fc2_prefetch : vit->kernel[LINEAR_BIAS], rows, HIDDEN_DIM, D,
+         vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch,
+         prefetch_fc2 ? PROFILE_FC2_PREFETCH : PROFILE_FC2);
   residual_add(vit, rows, vit->residual, vit->branch, Y, 0);
 }
 

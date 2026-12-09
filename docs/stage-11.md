@@ -28,7 +28,7 @@ A second prototype launched dense K/V tiles plus one strided tile of class queri
 Stage 11 already alternates two encoder activation buffers between layers. That reuses storage; it does not overlap transfers or prefetch GEMM tiles.
 
 1. **Overlap transfers between batches.** Stage 11 uploads each batch on one in-order queue and waits for a blocking result read before proceeding. [Stage 12](stage-12.md) tests two device input slots so the next batch can upload while the GPU computes the current one. It uses events to protect slot reuse, keeps per-image uploads, and confirms overlap without CPU packing. A separate packed-upload experiment had not improved wall time reliably once CPU copying was included.
-2. **Prefetch GEMM tiles.** The tiled kernels stage one A/B tile at a time in local memory. Test alternating two local-memory tile buffers so loading the next K slice can overlap arithmetic on the current one. Start with a large projection such as FC2. Extra local memory, synchronization, or register pressure can cancel the gain; two buffers alone do not prove overlap. Check kernel time and full-model forward time before adopting it.
+2. **Prefetch GEMM tiles.** [Stage 13](stage-13.md) alternates two local-memory tile buffers for FC2 and requests the next K slice before computing the current one. Both GPUs saw lower FC2 GPU time, but the full-program gain did not reproduce. Extra local memory and register pressure can reduce the gain; two buffers alone do not prove overlap.
 
 ## Validation and reproduction
 
