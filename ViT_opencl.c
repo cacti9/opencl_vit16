@@ -14,7 +14,7 @@
 #include "ViT_opencl.h"
 
 // Each Git stage defaults to the newest implementation it contains.
-#define VIT_MAX_STAGE 9
+#define VIT_MAX_STAGE 10
 #define DEFAULT_BATCH 4
 #define LN_THREADS 128
 #define S_BM 16
@@ -23,9 +23,10 @@
 // Keep the launch constants in sync with kernel_merge.cl.
 #define BM 32
 #define BN 64
-#define FC1_BM 64  // Stage 9: matches kernel_fc1.cl; BN is unchanged.
+#define WIDE_PROJECTION_BM 64  // FC1/QKV in kernel_fc1.cl; BN is unchanged.
 #define TM 4
 #define TN 4
+#define WIDE_PROJECTION_THREADS ((WIDE_PROJECTION_BM * BN) / (TM * TN))
 #define NUM_THREADS ((BM * BN) / (TM * TN))
 #define SOFTMAX_THREADS 256
 #define SMALL_SOFTMAX_THREADS 64
@@ -79,7 +80,7 @@ typedef struct {
 typedef struct {
   int stage, batch;
   Profile *profile;
-  cl_kernel class_norm;
+  cl_kernel class_norm, wide_fc1, wide_qkv;
   cl_context context;
   cl_command_queue queue;
   cl_program program;
@@ -97,9 +98,12 @@ static void fail(const char *message) {
 static int select_stage(void) {
   const char *value = getenv("VIT_STAGE");
   if (!value || !*value) return VIT_MAX_STAGE;
-  if (value[1] || value[0] < '0' || value[0] > '0' + VIT_MAX_STAGE || value[0] == '6')
-    fail("VIT_STAGE must be 0 through 5 or 7 through 9 (Stage 6 is a report)");
-  return value[0] - '0';
+  char *end;
+  errno = 0;
+  const long stage = strtol(value, &end, 10);
+  if (errno || end == value || *end || stage < 0 || stage > VIT_MAX_STAGE || stage == 6)
+    fail("VIT_STAGE must be 0 through 5 or 7 through 10 (Stage 6 is a report)");
+  return (int)stage;
 }
 
 static int select_batch(int stage) {
@@ -179,6 +183,41 @@ static cl_device_id select_gpu(void) {
   return NULL;
 }
 
+// A compiled kernel can have a lower work-group limit than the device.
+static cl_kernel try_wide_projection(cl_program program, cl_device_id device,
+                                      cl_ulong device_local_bytes, const char *name) {
+  cl_int err;
+  cl_kernel kernel = clCreateKernel(program, name, &err);
+  CHECK_ERROR(err);
+  size_t max_group;
+  cl_ulong local_bytes;
+  CHECK_ERROR(clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_WORK_GROUP_SIZE,
+                                      sizeof(max_group), &max_group, NULL));
+  CHECK_ERROR(clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_LOCAL_MEM_SIZE,
+                                      sizeof(local_bytes), &local_bytes, NULL));
+  if (max_group >= WIDE_PROJECTION_THREADS && local_bytes <= device_local_bytes) return kernel;
+  CHECK_ERROR(clReleaseKernel(kernel));
+  return NULL;  // Use the existing 128-work-item projection.
+}
+
+static void select_wide_projections(ViT *vit, cl_device_id device) {
+  cl_uint dims;
+  size_t max_group;
+  cl_ulong local_bytes;
+  CHECK_ERROR(clGetDeviceInfo(device, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS, sizeof(dims), &dims, NULL));
+  CHECK_ERROR(clGetDeviceInfo(device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_group), &max_group, NULL));
+  if (max_group < WIDE_PROJECTION_THREADS) return;
+  size_t *max_items = checked_malloc(dims * sizeof(*max_items));
+  CHECK_ERROR(clGetDeviceInfo(device, CL_DEVICE_MAX_WORK_ITEM_SIZES, dims * sizeof(*max_items), max_items, NULL));
+  const int wide_first_dim = max_items[0] >= WIDE_PROJECTION_THREADS;
+  free(max_items);
+  if (!wide_first_dim) return;
+  CHECK_ERROR(clGetDeviceInfo(device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_bytes), &local_bytes, NULL));
+  vit->wide_fc1 = try_wide_projection(vit->program, device, local_bytes, "linear_fc1");
+  if (vit->stage >= 10)
+    vit->wide_qkv = try_wide_projection(vit->program, device, local_bytes, "linear_qkv");
+}
+
 static void init_opencl(ViT *vit) {
   const cl_device_id device = select_gpu();
   cl_int err;
@@ -196,7 +235,7 @@ static void init_opencl(ViT *vit) {
   char *matmul = vit->batch ? get_source_code("kernel_batched.cl", &length[2])
       : study ? NULL : get_source_code(path, &length[2]);
   char *softmax = vit->stage >= 8 ? get_source_code("kernel_softmax.cl", &length[3]) : NULL;
-  char *fc1 = vit->stage == 9 ? get_source_code("kernel_fc1.cl", &length[4]) : NULL;
+  char *fc1 = vit->stage >= 9 ? get_source_code("kernel_fc1.cl", &length[4]) : NULL;
   const char *sources[] = {common, model, matmul, softmax, fc1};
   const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL);
   vit->program = clCreateProgramWithSource(vit->context, source_count, sources, length, &err);
@@ -233,7 +272,6 @@ static void init_opencl(ViT *vit) {
     if (vit->stage >= 5 && i == LAYER_NORM) name = "layer_norm_group";
     if (vit->batch && batch_names[i]) name = batch_names[i];
     if (vit->stage >= 8 && i == SOFTMAX_ROWS) name = "softmax_rows_small";
-    if (vit->stage == 9 && i == LINEAR_GELU) name = "linear_fc1";
     vit->kernel[i] = clCreateKernel(vit->program, name, &err);
     CHECK_ERROR(err);
   }
@@ -241,6 +279,7 @@ static void init_opencl(ViT *vit) {
     vit->class_norm = clCreateKernel(vit->program, "batch_class_norm", &err);
     CHECK_ERROR(err);
   }
+  if (vit->stage >= 9) select_wide_projections(vit, device);
 }
 
 static cl_mem make_buffer(const ViT *vit, cl_mem_flags flags, size_t n, float *data) {
@@ -279,6 +318,8 @@ static void cleanup(ViT *vit) {
   for (int i = 0; i < NUM_WEIGHTS; ++i) CHECK_ERROR(clReleaseMemObject(vit->W[i]));
   for (int i = 0; i < NUM_KERNELS; ++i) CHECK_ERROR(clReleaseKernel(vit->kernel[i]));
   if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
+  if (vit->wide_fc1) CHECK_ERROR(clReleaseKernel(vit->wide_fc1));
+  if (vit->wide_qkv) CHECK_ERROR(clReleaseKernel(vit->wide_qkv));
   CHECK_ERROR(clReleaseProgram(vit->program));
   CHECK_ERROR(clReleaseCommandQueue(vit->queue));
   CHECK_ERROR(clReleaseContext(vit->context));
@@ -341,7 +382,8 @@ static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, 
     launch(vit, kernel, dims, global, NULL, op);
     return;
   }
-  const size_t bm = vit->stage == 9 && op == LINEAR_GELU ? FC1_BM : vit->stage >= 4 ? BM : S_BM;
+  const size_t bm = kernel == vit->wide_fc1 || kernel == vit->wide_qkv ? WIDE_PROJECTION_BM :
+      vit->stage >= 4 ? BM : S_BM;
   const size_t bn = vit->stage >= 4 ? BN : S_BN;
   const size_t threads = vit->stage == 1 ? bm * bn : bm * bn / (TM * TN);
   const size_t global[] = {((M + bm - 1) / bm) * threads, (N + bn - 1) / bn, heads};
@@ -351,6 +393,8 @@ static void launch_matmul(const ViT *vit, cl_kernel kernel, size_t M, size_t N, 
 
 static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
                    cl_mem A, cl_mem B, cl_mem bias, cl_mem C, int op) {
+  if (op == LINEAR_GELU && vit->wide_fc1) kernel = vit->wide_fc1;
+  if (op == PROFILE_QKV && vit->wide_qkv) kernel = vit->wide_qkv;
   SET_ARG(kernel, 0, M);
   SET_ARG(kernel, 1, K);
   SET_ARG(kernel, 2, N);

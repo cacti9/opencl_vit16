@@ -1,4 +1,4 @@
-// Stage 9: isolate the larger output tile to FC1 + erf-GELU.
+// Wide projection tile: FC1 + erf-GELU (Stage 9) and QKV (Stage 10).
 #define FC1_BM 64
 #define FC1_BN 64
 #define FC1_BK 16
@@ -68,3 +68,23 @@ __kernel void linear_fc1(const int M, const int K, const int N,
     }
   }
 }
+
+#if VIT_STAGE >= 10
+__kernel void linear_qkv(const int M, const int K, const int N,
+                         __global const float *A, __global const float *B,
+                         __global const float *bias, __global float *C) {
+  const int cRow = get_group_id(0), cCol = get_group_id(1);
+  const int threadRow = get_local_id(0) / (FC1_BN / TN), threadCol = get_local_id(0) % (FC1_BN / TN);
+  __local float4 As4[FC1_BK * (FC1_BM / 4)], Bs4[FC1_BK * (FC1_BN / 4)];
+  float r[TM * TN] = {0.0f};
+  matmul_fc1(K, A + cRow * FC1_BM * K, K, M - cRow * FC1_BM, 1,
+             B + cCol * FC1_BN * K, K, FC1_BN, 1, As4, Bs4, r);
+
+  const int col = cCol * FC1_BN + threadCol * TN;
+  const float4 b = ((__global const float4 *)(bias + cCol * FC1_BN))[threadCol];
+  for (int m = 0; m < TM; ++m) {
+    const int row = cRow * FC1_BM + threadRow * TM + m;
+    if (row < M) *(__global float4 *)(C + row * N + col) = vload4(m, r) + b;
+  }
+}
+#endif

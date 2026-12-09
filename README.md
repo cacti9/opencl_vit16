@@ -1,6 +1,6 @@
 # OpenCL ViT-B/16 baseline
 
-The full forward pass runs on the GPU. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 9, [larger FC1 tile](docs/stage-9.md)). Attention stays separate for each image. See [the stage comparison](docs/stages.md) for results.
+The full forward pass runs on the GPU. All 12 encoder layers use the same shapes. Select a stage with `VIT_STAGE` (default: 10, [larger QKV tile](docs/stage-10.md)). Attention stays separate for each image. See [the stage comparison](docs/stages.md) for results.
 
 ## Build and check
 
@@ -9,8 +9,9 @@ Run from `Transformer_Project/` so the executable can find `Data/`, `Network/`, 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/vit                      # default Stage 9, batch size 4; checks all 100 images
-VIT_BATCH=2 ./build/vit           # Stage 9, batch size 2
+./build/vit                       # default Stage 10, batch size 4; checks all 100 images
+VIT_BATCH=2 ./build/vit           # Stage 10, batch size 2
+VIT_STAGE=9 ./build/vit           # original QKV tile with the larger FC1 tile
 VIT_STAGE=8 ./build/vit           # original FC1 tile with tuned softmax
 VIT_STAGE=7 ./build/vit           # micro-batched path with original softmax
 VIT_STAGE=5 ./build/vit           # original one-image path
@@ -25,4 +26,4 @@ Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.
 
 ## Optimization notes
 
-See [Stage 0](docs/stage-0.md) for the baseline choices and [Stage 6](docs/stage-6.md) for the FC2 sweep and remaining optimization opportunities. Stage 6 did not change the runtime.
+See [Stage 0](docs/stage-0.md) for the baseline choices and [Stage 6](docs/stage-6.md) for the initial FC2 sweep. The [Stage 10 report](docs/stage-10.md#rtx-4060-compatibility-and-grading-preflight) explains the launch fallback and the RTX 4060 grading preflight.
