@@ -66,11 +66,12 @@ static const char *const kernel_names[NUM_KERNELS] = {
 
 enum {
   PROFILE_PATCH = NUM_KERNELS, PROFILE_QKV, PROFILE_OUT, PROFILE_FC2,
-  PROFILE_FC2_WEIGHT_PACK, PROFILE_FC2_TENSOR, NUM_PROFILE_OPS
+  PROFILE_FC2_WEIGHT_PACK, PROFILE_FC2_TENSOR, PROFILE_QKV_WEIGHT_PACK,
+  PROFILE_QKV_TENSOR, NUM_PROFILE_OPS
 };
 static const char *const projection_names[] = {
   "patch_projection", "qkv_projection", "out_projection", "fc2",
-  "fc2_weight_pack", "fc2_tensor"
+  "fc2_weight_pack", "fc2_tensor", "qkv_weight_pack", "qkv_tensor"
 };
 
 typedef struct {
@@ -88,9 +89,9 @@ typedef struct {
   Profile *profile;
   cl_kernel class_norm, wide_fc1, wide_qkv;
   cl_kernel cls_scores, cls_context, cls_residual;
-  cl_kernel fc2_pack_weights, fc2_tensor_kernel;
-  cl_mem fc2_half[DEPTH - 1];
-  int tensor_fc2, tensor_fc2_shared, tensor_fc2_m32, tensor_fc2_tile_k, tensor_fc2_variant;
+  cl_kernel pack_tensor_weights, tensor_projection;
+  cl_mem fc2_half[DEPTH - 1], qkv_half[DEPTH];
+  int tensor_fc2, tensor_qkv, tensor_fc2_shared, tensor_fc2_m32, tensor_fc2_tile_k, tensor_fc2_variant;
   cl_context context;
   cl_command_queue queue;
   cl_program program;
@@ -145,6 +146,14 @@ static int select_tensor_fc2(ViT *vit) {
   vit->tensor_fc2_tile_k = tile && *tile ? atoi(tile) : 32;
   if (vit->tensor_fc2_tile_k != 32 && vit->tensor_fc2_tile_k != 64)
     fail("VIT_FC2_TILE_K must be 32 or 64");
+  return 1;
+}
+
+static int select_tensor_qkv(int stage) {
+  const char *value = getenv("VIT_QKV_TENSOR");
+  if (!value || !*value || !strcmp(value, "0")) return 0;
+  if (strcmp(value, "1")) fail("VIT_QKV_TENSOR must be 0 or 1");
+  if (stage != 11) fail("VIT_QKV_TENSOR is available only with Stage 11");
   return 1;
 }
 
@@ -279,7 +288,8 @@ static void init_opencl(ViT *vit) {
   char *softmax = vit->stage >= 8 ? get_source_code("kernel_softmax.cl", &length[3]) : NULL;
   char *fc1 = vit->stage >= 9 ? get_source_code("kernel_fc1.cl", &length[4]) : NULL;
   char *cls = vit->stage >= 11 ? get_source_code("kernel_final_cls.cl", &length[5]) : NULL;
-  char *fc2_tensor = vit->tensor_fc2 ? get_source_code("kernel_fc2_tensor.cl", &length[6]) : NULL;
+  const int use_tensor = vit->tensor_fc2 || vit->tensor_qkv;
+  char *fc2_tensor = use_tensor ? get_source_code("kernel_fc2_tensor.cl", &length[6]) : NULL;
   const char *sources[] = {common, model, matmul, softmax, fc1, cls, fc2_tensor};
   const cl_uint source_count = 2 + (matmul != NULL) + (softmax != NULL) + (fc1 != NULL) +
                                (cls != NULL) + (fc2_tensor != NULL);
@@ -295,7 +305,7 @@ static void init_opencl(ViT *vit) {
 
   char options[160];
   snprintf(options, sizeof(options), "-cl-std=CL1.2 -DVIT_STAGE=%d -DVIT_FC2_TENSOR=%d -DVIT_FC2_TILE_K=%d -DVIT_FC2_VARIANT=%d",
-           vit->stage, vit->tensor_fc2, vit->tensor_fc2_tile_k, vit->tensor_fc2_variant);
+           vit->stage, use_tensor, vit->tensor_fc2_tile_k, vit->tensor_fc2_variant);
   err = clBuildProgram(vit->program, 1, &device, options, NULL, NULL);
   if (err == CL_SUCCESS) {
     const char *binary_path = getenv("VIT_PROGRAM_BINARY_FILE");
@@ -355,12 +365,12 @@ static void init_opencl(ViT *vit) {
     CHECK_ERROR(err);
   }
   if (vit->stage >= 9) select_wide_projections(vit, device);
-  if (vit->tensor_fc2) {
-    vit->fc2_pack_weights = clCreateKernel(vit->program, "fc2_pack_weights", &err);
+  if (use_tensor) {
+    vit->pack_tensor_weights = clCreateKernel(vit->program, "fc2_pack_weights", &err);
     CHECK_ERROR(err);
     const char *tensor_name = vit->tensor_fc2_m32 ? "fc2_tensor_shared_m32" :
         vit->tensor_fc2_shared ? "fc2_tensor_shared" : "fc2_tensor_direct";
-    vit->fc2_tensor_kernel = clCreateKernel(vit->program, tensor_name, &err);
+    vit->tensor_projection = clCreateKernel(vit->program, tensor_name, &err);
     CHECK_ERROR(err);
   }
 }
@@ -372,30 +382,35 @@ static cl_mem make_buffer(const ViT *vit, cl_mem_flags flags, size_t n, float *d
   return buffer;
 }
 
-static void init_buffers(ViT *vit, const Network *networks) {
+static cl_mem pack_projection(const ViT *vit, cl_mem weights, cl_int count, int op) {
   cl_int err;
+  const size_t bytes = (size_t)count * sizeof(cl_ushort);
+  cl_mem packed = clCreateBuffer(vit->context, CL_MEM_READ_WRITE, bytes, NULL, &err);
+  CHECK_ERROR(err);
+  cl_kernel kernel = vit->pack_tensor_weights;
+  SET_ARG(kernel, 0, count);
+  SET_ARG(kernel, 1, weights);
+  SET_ARG(kernel, 2, packed);
+  const size_t global = (size_t)count / 2;
+  launch(vit, kernel, 1, &global, NULL, op);
+  return packed;
+}
+
+static void init_buffers(ViT *vit, const Network *networks) {
   for (int i = 0; i < NUM_WEIGHTS; ++i) {
     vit->W[i] = make_buffer(vit, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                             networks[i].size, networks[i].data);
   }
-  if (vit->tensor_fc2) {
-    const int packed_count = HIDDEN_DIM * D;
-    const size_t packed_bytes = (size_t)packed_count * sizeof(cl_ushort);
-    for (int layer = 0; layer < DEPTH - 1; ++layer) {
-      const int w = 4 + layer * 12;
-      vit->fc2_half[layer] = clCreateBuffer(vit->context, CL_MEM_READ_WRITE,
-                                             packed_bytes, NULL, &err);
-      CHECK_ERROR(err);
-      const cl_int count = packed_count;
-      SET_ARG(vit->fc2_pack_weights, 0, count);
-      SET_ARG(vit->fc2_pack_weights, 1, vit->W[w + 10]);
-      SET_ARG(vit->fc2_pack_weights, 2, vit->fc2_half[layer]);
-      const size_t global = (size_t)packed_count / 2;
-      launch(vit, vit->fc2_pack_weights, 1, &global, NULL, PROFILE_FC2_WEIGHT_PACK);
-    }
-    // Include the one-time GPU-side FP32->FP16 weight packing in setup timing.
-    CHECK_ERROR(clFinish(vit->queue));
-  }
+  if (vit->tensor_qkv)
+    for (int layer = 0; layer < DEPTH; ++layer)
+      vit->qkv_half[layer] = pack_projection(vit, vit->W[4 + layer * 12 + 2], QKV_DIM * D,
+                                             PROFILE_QKV_WEIGHT_PACK);
+  if (vit->tensor_fc2)
+    for (int layer = 0; layer < DEPTH - 1; ++layer)
+      vit->fc2_half[layer] = pack_projection(vit, vit->W[4 + layer * 12 + 10], HIDDEN_DIM * D,
+                                             PROFILE_FC2_WEIGHT_PACK);
+  // Include the one-time GPU-side FP32->FP16 weight packing in setup timing.
+  if (vit->tensor_fc2 || vit->tensor_qkv) CHECK_ERROR(clFinish(vit->queue));
   const size_t batch = vit->batch ? vit->batch : 1;
   vit->image = make_buffer(vit, CL_MEM_READ_ONLY, batch * IN_CHANS * IMG_SIZE * IMG_SIZE, NULL);
   vit->patches = make_buffer(vit, CL_MEM_READ_WRITE, batch * (T - 1) * D, NULL);
@@ -420,8 +435,10 @@ static void cleanup(ViT *vit) {
   for (int i = 0; i < NUM_WEIGHTS; ++i) CHECK_ERROR(clReleaseMemObject(vit->W[i]));
   for (int i = 0; i < DEPTH - 1; ++i)
     if (vit->fc2_half[i]) CHECK_ERROR(clReleaseMemObject(vit->fc2_half[i]));
-  if (vit->fc2_pack_weights) CHECK_ERROR(clReleaseKernel(vit->fc2_pack_weights));
-  if (vit->fc2_tensor_kernel) CHECK_ERROR(clReleaseKernel(vit->fc2_tensor_kernel));
+  for (int i = 0; i < DEPTH; ++i)
+    if (vit->qkv_half[i]) CHECK_ERROR(clReleaseMemObject(vit->qkv_half[i]));
+  if (vit->pack_tensor_weights) CHECK_ERROR(clReleaseKernel(vit->pack_tensor_weights));
+  if (vit->tensor_projection) CHECK_ERROR(clReleaseKernel(vit->tensor_projection));
   for (int i = 0; i < NUM_KERNELS; ++i) CHECK_ERROR(clReleaseKernel(vit->kernel[i]));
   if (vit->class_norm) CHECK_ERROR(clReleaseKernel(vit->class_norm));
   if (vit->wide_fc1) CHECK_ERROR(clReleaseKernel(vit->wide_fc1));
@@ -514,14 +531,14 @@ static void linear(const ViT *vit, cl_kernel kernel, int M, int K, int N,
   launch_matmul(vit, kernel, M, N, 0, op);
 }
 
-static void tensor_linear_fc2(const ViT *vit, int layer, int M, int K, int N,
-                              cl_mem A, cl_mem bias, cl_mem C) {
-  cl_kernel kernel = vit->fc2_tensor_kernel;
+static void tensor_linear(const ViT *vit, int M, int K, int N,
+                          cl_mem A, cl_mem packed_weights, cl_mem bias, cl_mem C, int op) {
+  cl_kernel kernel = vit->tensor_projection;
   SET_ARG(kernel, 0, M);
   SET_ARG(kernel, 1, K);
   SET_ARG(kernel, 2, N);
   SET_ARG(kernel, 3, A);
-  SET_ARG(kernel, 4, vit->fc2_half[layer]);
+  SET_ARG(kernel, 4, packed_weights);
   SET_ARG(kernel, 5, bias);
   SET_ARG(kernel, 6, C);
   const size_t tile_m = vit->tensor_fc2_m32 ? 32 : 16;
@@ -529,7 +546,7 @@ static void tensor_linear_fc2(const ViT *vit, int layer, int M, int K, int N,
   const size_t threads = vit->tensor_fc2_m32 ? 512 : vit->tensor_fc2_shared ? 256 : 32;
   const size_t global[] = {((size_t)M + tile_m - 1) / tile_m * threads, (size_t)N / tile_n};
   const size_t local[] = {threads, 1};
-  launch(vit, kernel, 2, global, local, PROFILE_FC2_TENSOR);
+  launch(vit, kernel, 2, global, local, op);
 }
 
 static void patch_embedding(const ViT *vit, int n) {
@@ -562,10 +579,14 @@ static void layer_norm(const ViT *vit, size_t rows, cl_mem X, int w) {
   }
 }
 
-static void attention(const ViT *vit, int n, int w, int cls_only) {
+static void attention(const ViT *vit, int n, int layer, int w, int cls_only) {
   const int queries = cls_only ? 1 : T;
-  linear(vit, vit->kernel[LINEAR_BIAS], n * T, D, QKV_DIM,
-         vit->norm, vit->W[w], vit->W[w + 1], vit->QKV, PROFILE_QKV);
+  if (vit->tensor_qkv)
+    tensor_linear(vit, n * T, D, QKV_DIM, vit->norm, vit->qkv_half[layer],
+                  vit->W[w + 1], vit->QKV, PROFILE_QKV_TENSOR);
+  else
+    linear(vit, vit->kernel[LINEAR_BIAS], n * T, D, QKV_DIM,
+           vit->norm, vit->W[w], vit->W[w + 1], vit->QKV, PROFILE_QKV);
 
   cl_kernel kernel = cls_only ? vit->cls_scores : vit->kernel[SCORES];
   SET_ARG(kernel, 0, vit->QKV);
@@ -602,15 +623,15 @@ static void encoder(const ViT *vit, int n, int layer, cl_mem X, cl_mem Y) {
   const int cls_only = vit->stage >= 11 && layer == DEPTH - 1;
   const int rows = cls_only ? n : n * T;
   layer_norm(vit, n * T, X, w);  // The last block still needs every K/V token.
-  attention(vit, n, w + 2, cls_only);
+  attention(vit, n, layer, w + 2, cls_only);
   residual_add(vit, rows, X, vit->branch, vit->residual, cls_only);
 
   layer_norm(vit, rows, vit->residual, w + 6);
   linear(vit, vit->kernel[LINEAR_GELU], rows, D, HIDDEN_DIM,
          vit->norm, vit->W[w + 8], vit->W[w + 9], vit->hidden, LINEAR_GELU);
   if (vit->tensor_fc2 && layer < DEPTH - 1)
-    tensor_linear_fc2(vit, layer, rows, HIDDEN_DIM, D, vit->hidden,
-                      vit->W[w + 11], vit->branch);
+    tensor_linear(vit, rows, HIDDEN_DIM, D, vit->hidden, vit->fc2_half[layer],
+                  vit->W[w + 11], vit->branch, PROFILE_FC2_TENSOR);
   else
     linear(vit, vit->kernel[LINEAR_BIAS], rows, HIDDEN_DIM, D,
            vit->hidden, vit->W[w + 10], vit->W[w + 11], vit->branch, PROFILE_FC2);
@@ -638,6 +659,15 @@ void ViT_opencl(ImageData *image, Network *networks, float **probabilities) {
   vit.stage = select_stage();
   vit.batch = select_batch(vit.stage);
   select_tensor_fc2(&vit);
+  vit.tensor_qkv = select_tensor_qkv(vit.stage);
+  if (vit.tensor_qkv) {
+    if (vit.tensor_fc2 && (vit.tensor_fc2_variant != 3 || vit.tensor_fc2_tile_k != 32))
+      fail("Tensor QKV with Tensor FC2 requires VIT_FC2_TENSOR_VARIANT=shared_m32 and VIT_FC2_TILE_K=32");
+    // Both projections use the same compiled 32x64x32 kernel.
+    vit.tensor_fc2_shared = vit.tensor_fc2_m32 = 1;
+    vit.tensor_fc2_variant = 3;
+    vit.tensor_fc2_tile_k = 32;
+  }
   Profile profile = {0};
   const char *profile_path = getenv("VIT_PROFILE_FILE");
   vit.profile = profile_path && *profile_path ? &profile : NULL;

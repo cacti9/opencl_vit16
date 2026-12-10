@@ -25,15 +25,16 @@ Windows: use CMake with a recent MSVC and an OpenCL SDK, then run `.\build\Relea
 
 Both targets use the unchanged course `Main.c`. The GPU target links `ViT_entry.c` in place of `ViT_seq.c`, so the same call runs on OpenCL without changing the driver's output. The original `clock()` timer is not a portable wall-time measurement. Set `VIT_TIMING_FILE=/path/to/timing.csv` to record monotonic wall time for OpenCL setup, the full forward loop (including image transfers), and cleanup. Use an external wall timer to include file I/O and comparison. Separately, `VIT_PROFILE_FILE=/path/to/events.csv` records summed OpenCL kernel times per operation.
 
-## Experimental Tensor Core FC2
+## Experimental Tensor Core projections
 
 Stage 11's FP32 path is still the default. On the experimental branch, opt in with:
 
 ```sh
-VIT_GPU=1 VIT_FC2_TENSOR=1 ./build/vit
+VIT_GPU=1 VIT_FC2_TENSOR=1 ./build/vit  # FC2 only
+VIT_GPU=1 VIT_QKV_TENSOR=1 ./build/vit  # QKV only
 ```
 
-`ViT_opencl.c` loads `kernel_fc2_tensor.cl` only when enabled. The kernel uses NVIDIA inline PTX for FC2 in encoder blocks 1–11; it does not require CUDA runtime or cuBLAS. This mixed-precision path was tested on Linux with the RTX 5090 and RTX 4060 Ti, not on native Windows. Leave `VIT_FC2_TENSOR` unset to run the original FP32 path. See the [Tensor Core FC2 report](docs/tensor-core-fc2.md) for the tile sweep, measured speedups, and remaining experiments.
+`ViT_opencl.c` loads `kernel_fc2_tensor.cl` only when either path is enabled. It uses NVIDIA inline PTX without CUDA runtime or cuBLAS. Both paths were tested on Linux with the RTX 5090 and RTX 4060 Ti, not on native Windows. Leave both flags unset for the original FP32 path. See the [FC2 report](docs/tensor-core-fc2.md) and [QKV report](docs/tensor-core-qkv.md) for correctness, timings, and how to enable both.
 
 ## Optimization notes
 
